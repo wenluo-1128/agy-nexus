@@ -1,0 +1,14 @@
+{
+  "name": "agy-nexus-server",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "AGY Nexus Cloud Relay & PWA Server for Antigravity Desktop App remote multi-agent control",
+  "main": "src/index.mjs",
+  "scripts": {
+    "start": "node src/index.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.1"
+  }
+}

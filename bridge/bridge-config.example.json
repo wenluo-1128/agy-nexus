@@ -1,0 +1,6 @@
+{
+  "relayWsUrl": "wss://agy.example.com/ws/bridge",
+  "bridgeToken": "REPLACE_WITH_YOUR_BRIDGE_TOKEN",
+  "bridgeId": "win-primary",
+  "hostname": "My-Windows-PC"
+}

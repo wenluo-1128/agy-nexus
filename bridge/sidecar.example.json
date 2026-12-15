@@ -1,0 +1,9 @@
+{
+  "name": "agy-nexus",
+  "description": "AGY Nexus cloud relay bridge for Antigravity Desktop App",
+  "command": "pythonw",
+  "args": [
+    "C:\\path\\to\\agy-nexus\\bridge\\main.py"
+  ],
+  "restartPolicy": "onFailure"
+}

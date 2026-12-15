@@ -1,0 +1,373 @@
+"""Offline unit tests for desktop_control and quota services."""
+
+from __future__ import annotations
+
+import base64
+import io
+import unittest
+
+from PIL import Image
+
+from _test_helpers import BRIDGE_DIR  # noqa: F401
+
+try:
+    from agy_bridge.desktop_control import DesktopController
+    from agy_bridge.quota import QuotaService, parse_agy_models, parse_agy_usage
+
+    IMPORT_ERROR = None
+except ImportError as exc:  # pragma: no cover - expected during RED phase
+    IMPORT_ERROR = exc
+
+
+class FakeScreenBackend:
+    def __init__(self, width: int = 1920, height: int = 1080) -> None:
+        self.width = width
+        self.height = height
+        self.calls = 0
+
+    def capture(self) -> Image.Image:
+        self.calls += 1
+        return Image.new("RGB", (self.width, self.height), color=(30, 60, 90))
+
+
+class SpyInputBackend:
+    def __init__(self, width: int = 1920, height: int = 1080) -> None:
+        self.width = width
+        self.height = height
+        self.cursor = [500, 500]
+        self.events: list[tuple] = []
+
+    def get_screen_size(self) -> tuple[int, int]:
+        return self.width, self.height
+
+    def get_cursor_pos(self) -> tuple[int, int]:
+        return self.cursor[0], self.cursor[1]
+
+    def move_abs(self, x: int, y: int) -> None:
+        self.cursor = [x, y]
+        self.events.append(("move_abs", x, y))
+
+    def click(self, button: str = "left", count: int = 1) -> None:
+        self.events.append(("click", button, count))
+
+    def scroll(self, dx: int, dy: int) -> None:
+        self.events.append(("scroll", dx, dy))
+
+    def type_text(self, text: str) -> None:
+        self.events.append(("type_text", text))
+
+    def press_key(self, key: str) -> None:
+        self.events.append(("press_key", key))
+
+    def hotkey(self, keys: list[str]) -> None:
+        self.events.append(("hotkey", list(keys)))
+
+
+class DesktopAndQuotaTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        if IMPORT_ERROR is not None:
+            self.fail(f"agy_bridge.desktop_control or quota not implemented yet: {IMPORT_ERROR}")
+
+    def test_win32_sendinput_struct_size_matches_platform_abi(self) -> None:
+        import ctypes
+        from agy_bridge.desktop_control import _INPUT
+
+        expected = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
+        self.assertEqual(ctypes.sizeof(_INPUT), expected)
+
+    def test_desktop_snapshot_resizes_and_encodes_jpeg(self) -> None:
+        screen = FakeScreenBackend(1920, 1080)
+        ctrl = DesktopController(screen_backend=screen, input_backend=SpyInputBackend(), now_fn=lambda: 1700000123000)
+        snap = ctrl.snapshot(max_width=960, quality=60)
+        self.assertEqual(snap["screenWidth"], 1920)
+        self.assertEqual(snap["screenHeight"], 1080)
+        self.assertEqual(snap["width"], 960)
+        self.assertEqual(snap["height"], 540)
+        self.assertEqual(snap["ts"], 1700000123000)
+
+        raw = base64.b64decode(snap["jpegBase64"])
+        img = Image.open(io.BytesIO(raw))
+        self.assertEqual(img.size, (960, 540))
+
+    def test_desktop_control_normalized_and_relative_actions(self) -> None:
+        spy = SpyInputBackend(1920, 1080)
+        ctrl = DesktopController(screen_backend=FakeScreenBackend(), input_backend=spy)
+        ctrl.arm(armed=True, ttl_sec=60)
+
+        ctrl.control({"action": "click", "x": 0.5, "y": 0.5})
+        self.assertEqual(spy.events[0], ("move_abs", 959, 539))
+        self.assertEqual(spy.events[1], ("click", "left", 1))
+
+        ctrl.control({"action": "move", "dx": 40, "dy": -20})
+        self.assertEqual(spy.events[2], ("move_abs", 999, 519))
+
+        ctrl.control({"action": "dblclick"})
+        self.assertEqual(spy.events[3], ("click", "left", 2))
+
+        ctrl.control({"action": "rclick", "x": 0.0, "y": 1.0})
+        self.assertEqual(spy.events[4], ("move_abs", 0, 1079))
+        self.assertEqual(spy.events[5], ("click", "right", 1))
+
+        ctrl.control({"action": "scroll", "dx": 0, "dy": -3})
+        self.assertEqual(spy.events[6], ("scroll", 0, -3))
+
+        ctrl.control({"action": "type", "text": "你好 AGY"})
+        self.assertEqual(spy.events[7], ("type_text", "你好 AGY"))
+
+        ctrl.control({"action": "key", "key": "Enter"})
+        self.assertEqual(spy.events[8], ("press_key", "Enter"))
+
+        ctrl.control({"action": "hotkey", "keys": ["ctrl", "c"]})
+        self.assertEqual(spy.events[9], ("hotkey", ["ctrl", "c"]))
+
+    def test_desktop_control_lease_lock_hotkey_guard_and_bounds(self) -> None:
+        from agy_bridge.antigravity_api import AntigravityError
+
+        clock = [100.0]
+        spy = SpyInputBackend(1920, 1080)
+        ctrl = DesktopController(
+            screen_backend=FakeScreenBackend(),
+            input_backend=spy,
+            now_monotonic=lambda: clock[0],
+        )
+
+        # Locked by default
+        self.assertFalse(ctrl.is_armed)
+        with self.assertRaises(AntigravityError) as ctx:
+            ctrl.control({"action": "click", "x": 0.5, "y": 0.5})
+        self.assertEqual(ctx.exception.code, "DESKTOP_LOCKED")
+
+        # TTL capped at 900s
+        armed_res = ctrl.arm(armed=True, ttl_sec=3600)
+        self.assertTrue(armed_res["armed"])
+        self.assertEqual(armed_res["ttlSec"], 900)
+        self.assertTrue(ctrl.is_armed)
+
+        # Dangerous OS-escape hotkeys blocked (including aliases & extra modifiers)
+        dangerous = [
+            ["win", "r"],
+            ["lwin", "r"],
+            ["meta", "x"],
+            ["cmd", "l"],
+            ["control", "shift", "escape"],
+            ["alt", "f4"],
+            ["ctrl", "alt", "delete"],
+            ["ctrl", "alt", "shift", "del"],
+        ]
+        for combo in dangerous:
+            with self.assertRaises(AntigravityError) as ctx:
+                ctrl.control({"action": "hotkey", "keys": combo})
+            self.assertEqual(ctx.exception.code, "FORBIDDEN_HOTKEY", f"Should block {combo}")
+
+        # > 4 keys rejected
+        with self.assertRaises(AntigravityError) as ctx:
+            ctrl.control({"action": "hotkey", "keys": ["ctrl", "shift", "alt", "a", "b"]})
+        self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+
+        # type_text > 500 chars rejected
+        with self.assertRaises(AntigravityError) as ctx:
+            ctrl.control({"action": "type", "text": "x" * 501})
+        self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+
+        # Non-finite coordinates rejected
+        for bad_params in (
+            {"action": "move", "x": float("nan"), "y": 0.5},
+            {"action": "move", "x": float("inf"), "y": 0.5},
+            {"action": "move", "dx": float("-inf"), "dy": 0},
+            {"action": "scroll", "dx": 0, "dy": float("nan")},
+        ):
+            with self.assertRaises(AntigravityError) as ctx:
+                ctrl.control(bad_params)
+            self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+
+        # Scroll clamped to [-20, 20]
+        ctrl.control({"action": "scroll", "dx": 100, "dy": -999})
+        self.assertEqual(spy.events[-1], ("scroll", 20, -20))
+
+        # Lease expiry auto-locks
+        clock[0] += 901.0
+        self.assertFalse(ctrl.is_armed)
+        with self.assertRaises(AntigravityError) as ctx:
+            ctrl.control({"action": "click", "x": 0.5, "y": 0.5})
+        self.assertEqual(ctx.exception.code, "DESKTOP_LOCKED")
+
+        # Explicit disarm locks immediately
+        ctrl.arm(armed=True, ttl_sec=60)
+        self.assertTrue(ctrl.is_armed)
+        ctrl.disarm()
+        self.assertFalse(ctrl.is_armed)
+
+    def test_quota_env_scrubbing_strips_bridge_and_csrf_secrets(self) -> None:
+        from agy_bridge.quota import build_safe_quota_env
+
+        env = build_safe_quota_env(
+            {
+                "PATH": "/usr/bin",
+                "AGY_BRIDGE_TOKEN": "secret-tok",
+                "AGY_SESSION_SECRET": "secret-sess",
+                "AGY_PASSWORD_HASH": "scrypt$...",
+                "ANTIGRAVITY_CSRF_TOKEN": "csrf-secret",
+                "USERPROFILE": "C:\\Users\\demo",
+            }
+        )
+        self.assertNotIn("AGY_BRIDGE_TOKEN", env)
+        self.assertNotIn("AGY_SESSION_SECRET", env)
+        self.assertNotIn("AGY_PASSWORD_HASH", env)
+        self.assertNotIn("ANTIGRAVITY_CSRF_TOKEN", env)
+        self.assertEqual(env["USERPROFILE"], "C:\\Users\\demo")
+
+    def test_win32_hotkey_releases_modifiers_on_exception_and_safe_path_rejects_bat_and_cwd(self) -> None:
+        import os
+        import tempfile
+        from pathlib import Path
+        from agy_bridge.antigravity_api import find_safe_executable_in_path
+        from agy_bridge.desktop_control import Win32InputBackend, _KEYEVENTF_KEYUP
+
+        # Verify try/finally releases pressed modifiers if a mid-sequence keybd_event raises
+        events: list[tuple[int, int]] = []
+
+        class FailingUser32:
+            def keybd_event(self, vk, scan, flags, extra):
+                events.append((vk, flags))
+                if flags == 0 and len(events) == 2:
+                    raise RuntimeError("injected Win32 failure")
+
+        backend = Win32InputBackend.__new__(Win32InputBackend)
+        backend._user32 = FailingUser32()
+        with self.assertRaises(RuntimeError):
+            backend.hotkey(["ctrl", "c"])
+        # First key (ctrl=0x11) pressed down, then released with KEYUP in finally
+        self.assertIn((0x11, 0), events)
+        self.assertIn((0x11, _KEYEVENTF_KEYUP), events)
+
+        # Verify find_safe_executable_in_path rejects .bat/.cmd and never executes from CWD
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / "fakecli.bat").write_text("@echo off\r\n", encoding="utf-8")
+            (tmp_path / "fakecli.cmd").write_text("@echo off\r\n", encoding="utf-8")
+            self.assertEqual(find_safe_executable_in_path("fakecli", env_path=str(tmp_path)), "")
+
+            # Even if fakecli.exe sits in CWD, passing a PATH that omits CWD must NOT find it
+            cwd_dir = tmp_path / "cwd_trap"
+            cwd_dir.mkdir()
+            (cwd_dir / "trapbin.exe").write_bytes(b"MZ")
+            other_dir = tmp_path / "clean_path"
+            other_dir.mkdir()
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(cwd_dir)
+                self.assertEqual(find_safe_executable_in_path("trapbin", env_path=str(other_dir)), "")
+            finally:
+                os.chdir(prev_cwd)
+
+    def test_parse_real_agy_usage_and_models_tsv(self) -> None:
+        usage_raw = (
+            "Gemini Models\tWeekly Limit Remaining\t95%\t2026-12-22T06:58:40Z\n"
+            "Gemini Models\tFive Hour Limit Remaining\t82%\t2026-12-15T11:58:40Z\n"
+            "Claude and GPT models\tWeekly Limit Remaining\t6%\t2026-12-16T09:51:12Z\n"
+            "Claude and GPT models\tFive Hour Limit Remaining\t100%\t\n"
+        )
+        quotas = parse_agy_usage(usage_raw)
+        self.assertEqual(len(quotas), 4)
+        self.assertEqual(quotas[0]["group"], "Gemini Models")
+        self.assertEqual(quotas[0]["remainingPercent"], 95)
+        self.assertEqual(quotas[0]["resetAt"], "2026-12-22T06:58:40Z")
+        self.assertEqual(quotas[3]["remainingPercent"], 100)
+        self.assertEqual(quotas[3]["resetAt"], "")
+
+        models_raw = (
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+            "gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n"
+            "claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n"
+        )
+        models = parse_agy_models(models_raw)
+        self.assertEqual(len(models), 3)
+        self.assertEqual(models[0]["id"], "gemini-4-neon-high")
+        self.assertEqual(models[0]["label"], "Gemini 4 Neon (High)")
+        self.assertEqual(models[0]["tier"], "high")
+        self.assertEqual(models[1]["tier"], "orchestrator")
+        self.assertEqual(models[2]["tier"], "medium")
+
+    async def test_quota_service_caches_with_ttl_and_supports_force_refresh(self) -> None:
+        clock = [1000.0]
+        calls = 0
+
+        async def fake_cmd(cmd: list[str], timeout: float) -> tuple[int, str, str]:
+            nonlocal calls
+            calls += 1
+            if cmd[-1] == "usage":
+                return 0, "Gemini Models\tFive Hour Limit Remaining\t80%\t2026-12-15T12:00:00Z\n", ""
+            return 0, "gemini-4-neon-high\tGemini 4 Neon (High)\n", ""
+
+        svc = QuotaService(
+            command_runner=fake_cmd,
+            ttl_sec=300.0,
+            now_monotonic=lambda: clock[0],
+            now_iso=lambda: "2026-12-15T11:00:00Z",
+        )
+        r1 = await svc.get_quota()
+        self.assertEqual(calls, 2)
+        self.assertEqual(r1["quotas"][0]["remainingPercent"], 80)
+
+        # Within TTL -> cache hit
+        clock[0] += 120.0
+        r2 = await svc.get_quota()
+        self.assertEqual(calls, 2)
+        self.assertEqual(r2["cachedAt"], "2026-12-15T11:00:00Z")
+
+        # Force refresh -> bypasses TTL
+        await svc.get_quota(force=True)
+        self.assertEqual(calls, 4)
+
+        # Fallback models when CLI fails
+        async def failing_cmd(cmd: list[str], timeout: float) -> tuple[int, str, str]:
+            return 1, "", "agy not found"
+
+        fallback_svc = QuotaService(command_runner=failing_cmd, ttl_sec=300.0)
+        rf = await fallback_svc.get_quota()
+        self.assertGreater(len(rf["models"]), 0)
+
+    def test_multi_monitor_bbox_capture_and_negative_coord_click_mapping(self) -> None:
+        from PIL import Image
+        from agy_bridge.desktop_control import DesktopController
+
+        class MultiScreenBackend:
+            supports_bbox = True
+
+            def __init__(self) -> None:
+                self.captured_bboxes: list[tuple[int, int, int, int] | None] = []
+
+            def list_monitors(self) -> list[dict]:
+                return [
+                    {"id": "0", "label": "主屏 1", "left": 0, "top": 0, "right": 1920, "bottom": 1080, "width": 1920, "height": 1080, "primary": True},
+                    {"id": "1", "label": "副屏 2", "left": -1920, "top": -280, "right": 0, "bottom": 800, "width": 1920, "height": 1080, "primary": False},
+                    {"id": "all", "label": "全部屏幕", "left": -1920, "top": -280, "right": 1920, "bottom": 1080, "width": 3840, "height": 1360, "primary": False},
+                ]
+
+            def capture(self, *, bbox=None, all_screens=False):
+                self.captured_bboxes.append(bbox)
+                w = bbox[2] - bbox[0] if bbox else 1920
+                h = bbox[3] - bbox[1] if bbox else 1080
+                return Image.new("RGB", (w, h), color=(30, 80, 120))
+
+        screen = MultiScreenBackend()
+        spy = SpyInputBackend(1920, 1080)
+        ctrl = DesktopController(screen_backend=screen, input_backend=spy)
+        ctrl.arm(armed=True, ttl_sec=60)
+
+        snap2 = ctrl.snapshot(max_width=960, quality=60, screen_id="1")
+        self.assertEqual(snap2["screenId"], "1")
+        self.assertEqual(len(snap2["monitors"]), 3)
+        self.assertEqual(screen.captured_bboxes[-1], (-1920, -280, 0, 800))
+
+        # Normalized center click on Monitor 2 maps inside negative coordinate space (-1920..-1, -280..799)
+        ctrl.control({"action": "click", "x": 0.5, "y": 0.5, "screenId": "1"})
+        move_evt = spy.events[0]
+        self.assertEqual(move_evt[0], "move_abs")
+        self.assertLess(move_evt[1], 0)
+        self.assertAlmostEqual(move_evt[1], -1920 + int(0.5 * 1919), delta=1)
+        self.assertAlmostEqual(move_evt[2], -280 + int(0.5 * 1079), delta=1)
+
+
+if __name__ == "__main__":
+    unittest.main()

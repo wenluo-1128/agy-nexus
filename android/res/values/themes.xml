@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.AGY.Base" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/ceramic_light</item>
+        <item name="android:colorBackground">@color/ceramic_light</item>
+        <item name="android:statusBarColor">@color/ceramic_light</item>
+        <item name="android:navigationBarColor">@color/ceramic_light</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:colorPrimary">@color/charcoal_matte</item>
+        <item name="android:colorAccent">@color/terracotta_accent</item>
+    </style>
+
+    <style name="Theme.AGY" parent="Theme.AGY.Base" />
+</resources>

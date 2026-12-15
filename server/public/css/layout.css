@@ -1,0 +1,415 @@
+.app-root {
+  height: 100%;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.boot-screen {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  background: var(--bg-canvas);
+}
+
+.boot-logo {
+  width: 44px;
+  height: 44px;
+  border-radius: 11px;
+  display: block;
+}
+
+.boot-title {
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.025em;
+  color: var(--ink-primary);
+}
+
+.boot-sub {
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+/* Shell Layout */
+.nexus-shell {
+  height: 100%;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* Mobile-Only Global Top Bar (Hidden on Desktop >= 960px & Hidden inside Mobile Chat Detail) */
+.top-header {
+  flex: 0 0 auto;
+  height: calc(var(--header-h) + var(--safe-top));
+  padding-top: var(--safe-top);
+  padding-left: 14px;
+  padding-right: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--bg-glass);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border-bottom: 1px solid var(--border-subtle);
+  z-index: 30;
+}
+
+.top-header.is-hidden {
+  display: none;
+}
+
+.header-left,
+.header-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.brand-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 660;
+  font-size: 15px;
+  letter-spacing: -0.03em;
+  color: var(--ink-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.brand-svg {
+  display: block;
+  flex-shrink: 0;
+}
+
+.shell-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  position: relative;
+  overflow: hidden;
+}
+
+/* Desktop Full-Height Left Rail (288px) */
+.desktop-rail {
+  display: none;
+  flex: 0 0 var(--rail-w);
+  width: var(--rail-w);
+  height: 100%;
+  background: var(--bg-sidebar);
+  border-right: 1px solid var(--border-subtle);
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.rail-header {
+  flex: 0 0 auto;
+  height: var(--canvas-header-h);
+  padding: 0 12px 0 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.rail-header-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.rail-nav {
+  flex: 0 0 auto;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 3px;
+  margin: 0 12px 8px;
+  padding: 3px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+}
+
+.rail-conv-host {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.rail-footer {
+  flex: 0 0 auto;
+  height: 44px;
+  padding: 0 10px 0 12px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  background: var(--bg-sidebar);
+}
+
+.rail-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+/* Main View Canvas */
+.main-canvas {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+  background: var(--bg-canvas);
+}
+
+/* Mobile 3-Tab Bottom Navigation */
+.mobile-tabbar {
+  flex: 0 0 auto;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  align-items: center;
+  height: calc(var(--tabbar-h) + var(--safe-bottom));
+  padding-bottom: var(--safe-bottom);
+  padding-left: 12px;
+  padding-right: 12px;
+  background: var(--bg-glass);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border-top: 1px solid var(--border-subtle);
+  z-index: 30;
+}
+
+.mobile-tabbar.is-hidden {
+  display: none;
+}
+
+.tab-btn {
+  height: 48px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 520;
+  position: relative;
+  transition: color var(--dur-fast) var(--ease-out);
+}
+
+.tab-icon-wrap {
+  width: 44px;
+  height: 26px;
+  border-radius: var(--radius-pill);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast);
+}
+
+.tab-btn.is-active {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.tab-btn.is-active .tab-icon-wrap {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.tab-badge {
+  position: absolute;
+  top: -3px;
+  right: 2px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 10px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 0 0 2px var(--bg-canvas);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Chat Split View */
+.chat-view {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+}
+
+.mobile-conv-list-wrap,
+.chat-detail-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+}
+
+/* Fleet & Monitor Scrolling Pages */
+.page-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 18px 16px 36px;
+}
+
+.page-container {
+  width: 100%;
+  max-width: 860px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.page-container.is-wide {
+  max-width: 1020px;
+}
+
+/* Overlays, Drawers, Modals, Toasts */
+.overlay-root {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 60;
+}
+
+/* Pure opacity fade — zero full-screen translateY jitter */
+.backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(20, 18, 16, 0.38);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  animation: fadeIn 150ms var(--ease-out);
+}
+
+.backdrop.is-center {
+  align-items: center;
+  padding: 16px;
+}
+
+.backdrop.is-drawer {
+  align-items: stretch;
+  justify-content: flex-end;
+  padding: 0;
+}
+
+.drawer-panel {
+  width: min(420px, 100vw);
+  height: 100%;
+  background: var(--bg-canvas);
+  border-left: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding-top: var(--safe-top);
+  padding-bottom: var(--safe-bottom);
+  animation: slideInRight 210ms var(--ease-out);
+}
+
+.sheet-panel {
+  width: min(600px, 100%);
+  max-height: 88vh;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding-bottom: var(--safe-bottom);
+  animation: fadeInUp 190ms var(--ease-out);
+}
+
+.modal-panel {
+  width: min(440px, 100%);
+  max-height: 86vh;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: fadeInUp 170ms var(--ease-out);
+}
+
+.toast-root {
+  position: fixed;
+  top: calc(var(--safe-top) + 14px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 90;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+  width: min(380px, calc(100vw - 24px));
+}
+
+/* Desktop Breakpoint (>= 960px): Claude Desktop / Linear Full-Height 2-Pane */
+@media (min-width: 960px) {
+  .top-header {
+    display: none !important;
+  }
+
+  .desktop-rail {
+    display: flex;
+  }
+
+  .mobile-tabbar,
+  .mobile-only {
+    display: none !important;
+  }
+
+  .page-scroll {
+    padding: 26px 32px 44px;
+  }
+
+  .backdrop:not(.is-drawer) {
+    align-items: center;
+    padding: 24px;
+  }
+
+  .sheet-panel {
+    border-radius: var(--radius-md);
+    max-height: 84vh;
+    padding-bottom: 0;
+  }
+}

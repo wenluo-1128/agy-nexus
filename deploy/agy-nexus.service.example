@@ -1,0 +1,21 @@
+[Unit]
+Description=AGY Nexus Cloud Relay & Web Server (localhost only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/agy-nexus
+EnvironmentFile=/etc/agy-nexus.env
+ExecStart=/usr/bin/node /opt/agy-nexus/src/index.mjs
+Restart=always
+RestartSec=3
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/agy-nexus/data
+
+[Install]
+WantedBy=multi-user.target

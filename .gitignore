@@ -1,0 +1,32 @@
+# Dependencies & runtime state
+node_modules/
+server/node_modules/
+server/data/
+data/
+.env
+.env.*
+!.env.example
+bridge/bridge-config.json
+bridge/sidecar.json
+
+# Python caches & logs
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+*.log
+*.pid
+
+# Android build outputs, APKs & signing keystores
+android/.keystore/
+android/build/
+android/dist/
+*.apk
+*.aab
+*.idsig
+*.jks
+*.keystore
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp

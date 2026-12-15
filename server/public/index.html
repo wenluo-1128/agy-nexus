@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#F7F5F0" id="meta-theme-color">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="AGY">
+  <meta name="description" content="AGY — 桌面端 Antigravity 个人工作台">
+  <title>AGY</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="/icons/icon.svg">
+  <link rel="apple-touch-icon" href="/icons/icon-192.png">
+  <link rel="stylesheet" href="/css/tokens.css">
+  <link rel="stylesheet" href="/css/layout.css">
+  <link rel="stylesheet" href="/css/components.css">
+</head>
+<body>
+  <div id="app" class="app-root" aria-live="polite">
+    <div class="boot-screen">
+      <img class="boot-logo" src="/icons/icon.svg" alt="" width="44" height="44" aria-hidden="true">
+      <div class="boot-title">AGY</div>
+      <div class="boot-sub">正在连接桌面工作台…</div>
+    </div>
+  </div>
+  <div id="overlay-root" class="overlay-root"></div>
+  <div id="toast-root" class="toast-root" role="status" aria-live="polite"></div>
+  <script type="module" src="/js/app.mjs"></script>
+</body>
+</html>

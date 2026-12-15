@@ -1,0 +1,576 @@
+"""Offline unit tests for BridgeDispatcher, BridgeRunner, config loader, single-instance lock, and static guards."""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import websockets
+
+from _test_helpers import BRIDGE_DIR
+
+try:
+    import main as bridge_main
+    from agy_bridge.antigravity_api import AntigravityError, ProjectRegistry
+    from agy_bridge.config import BridgeConfig, SingleInstanceLock, load_config
+    from agy_bridge.desktop_control import DesktopController
+    from agy_bridge.fleet_orchestrator import FleetOrchestrator
+    from agy_bridge.quota import QuotaService
+    from agy_bridge.runner import BridgeDispatcher, BridgeRunner
+    from agy_bridge.transcript_reader import TranscriptReader
+    from agy_bridge.workspace_files import WorkspaceFilesService
+
+    IMPORT_ERROR = None
+except ImportError as exc:  # pragma: no cover - expected during RED phase
+    IMPORT_ERROR = exc
+
+
+class _FakeConvClient:
+    def __init__(self) -> None:
+        self.ls_address = "localhost:16305"
+        self.convs = {
+            "c-1": {
+                "id": "c-1",
+                "metadata": {"projectId": "p-1", "createTime": "2026-12-15T10:00:00Z", "tags": ["agy-nexus"]},
+                "annotations": {"title": "Alpha", "pinned": False, "starred": False, "archived": False},
+                "state": {"summary": "Alpha sum", "runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-15T10:01:00Z"},
+            }
+        }
+        self.last_create: dict | None = None
+
+    async def check_health(self) -> bool:
+        return True
+
+    async def list_conversations(self, **kwargs) -> dict:
+        if kwargs.get("parent_conversation_id"):
+            return {"conversations": []}
+        return {"conversations": list(self.convs.values()), "nextPageToken": ""}
+
+    async def get_conversation(self, cid: str) -> dict:
+        if cid not in self.convs:
+            raise AntigravityError("NOT_FOUND", f"missing {cid}")
+        return self.convs[cid]
+
+    async def create_conversation(self, **kwargs) -> dict:
+        self.last_create = kwargs
+        c = {
+            "id": "c-created",
+            "metadata": {"projectId": kwargs.get("project_id", ""), "tags": kwargs.get("tags") or []},
+            "annotations": {"title": kwargs.get("title", "")},
+            "state": {"summary": "", "runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-15T10:02:00Z"},
+        }
+        self.convs["c-created"] = c
+        return c
+
+    async def update_conversation(self, cid: str, annotations: dict) -> dict:
+        self.convs[cid]["annotations"].update(annotations)
+        return self.convs[cid]
+
+    async def delete_conversation(self, cid: str) -> None:
+        self.convs.pop(cid, None)
+
+
+class _FakeAgentApi:
+    def __init__(self) -> None:
+        self.sent: list[dict] = []
+
+    async def send_message(self, cid: str, content: str, *, model: str = "", attachments=None) -> dict:
+        self.sent.append({"cid": cid, "content": content, "model": model})
+        return {"ok": True, "conversationId": cid, "method": "agentapi"}
+
+
+class _FakeDesktop:
+    supported = True
+
+    def __init__(self) -> None:
+        self.controls: list[dict] = []
+
+    def snapshot(self, max_width: int = 1280, quality: int = 65) -> dict:
+        return {
+            "jpegBase64": "ZmFrZQ==",
+            "width": 640,
+            "height": 360,
+            "screenWidth": 1280,
+            "screenHeight": 720,
+            "ts": 12345,
+        }
+
+    def control(self, params: dict) -> dict:
+        self.controls.append(params)
+        return {"ok": True}
+
+
+class RunnerAndConfigTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        if IMPORT_ERROR is not None:
+            self.fail(f"agy_bridge.runner or config not implemented yet: {IMPORT_ERROR}")
+
+    def test_config_loads_file_and_env_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "bridge-config.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "relayWsUrl": "wss://agy.example.com/ws/bridge",
+                        "bridgeToken": "file-token",
+                        "bridgeId": "win-sidecar",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_config(
+                env={
+                    "AGY_BRIDGE_TOKEN": "env-token-override",
+                    "ANTIGRAVITY_LS_ADDRESS": "localhost:16305",
+                    "ANTIGRAVITY_CSRF_TOKEN": "csrf-abc",
+                    "ANTIGRAVITY_APP_DATA_DIR": tmp,
+                },
+                config_path=cfg_file,
+            )
+            self.assertEqual(cfg.relay_ws_url, "wss://agy.example.com/ws/bridge")
+            self.assertEqual(cfg.bridge_token, "env-token-override")
+            self.assertEqual(cfg.bridge_id, "win-sidecar")
+            self.assertEqual(cfg.ls_address, "localhost:16305")
+            self.assertEqual(cfg.csrf_token, "csrf-abc")
+
+    def test_single_instance_lock_replaces_existing_pid_cleanly(self) -> None:
+        killed: list[int] = []
+        alive = {9999, 8888}
+
+        def fake_is_alive(pid: int) -> bool:
+            return pid in alive
+
+        def fake_kill(pid: int) -> None:
+            killed.append(pid)
+            alive.discard(pid)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "bridge.pid"
+            pid_file.write_text(json.dumps({"pid": 9999, "cmdHint": "agy-nexus"}), encoding="utf-8")
+
+            lock = SingleInstanceLock(
+                pid_file,
+                current_pid=12345,
+                is_alive_fn=fake_is_alive,
+                is_bridge_process_fn=lambda pid: pid == 9999,
+                terminate_fn=fake_kill,
+                sleep_fn=lambda _: None,
+            )
+            lock.acquire()
+            self.assertEqual(killed, [9999])
+            stored = json.loads(pid_file.read_text(encoding="utf-8"))
+            self.assertEqual(stored["pid"], 12345)
+            self.assertEqual(stored["cmdHint"], "agy-nexus")
+            lock.release()
+            self.assertFalse(pid_file.exists())
+
+            # Non-bridge / recycled PID must NOT be terminated
+            killed.clear()
+            pid_file.write_text(json.dumps({"pid": 8888, "cmdHint": "agy-nexus"}), encoding="utf-8")
+            lock2 = SingleInstanceLock(
+                pid_file,
+                current_pid=23456,
+                is_alive_fn=fake_is_alive,
+                is_bridge_process_fn=lambda pid: False,
+                terminate_fn=fake_kill,
+                sleep_fn=lambda _: None,
+            )
+            replaced = lock2.acquire()
+            self.assertIsNone(replaced)
+            self.assertEqual(killed, [])
+            lock2.release()
+
+            # Real OS process verification sanity check (current Python process vs invalid/system PID)
+            import os
+            from agy_bridge.config import _default_is_bridge_process
+            self.assertTrue(_default_is_bridge_process(os.getpid()))
+            self.assertFalse(_default_is_bridge_process(4))
+            self.assertFalse(_default_is_bridge_process(0))
+
+    async def test_dispatcher_handles_rpc_methods_errors_watch_and_desktop_stream(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj_dir = root / "projects"
+            proj_dir.mkdir()
+            ws_dir = root / "ws"
+            ws_dir.mkdir()
+            (ws_dir / "hello.txt").write_text("hi", encoding="utf-8")
+            (proj_dir / "p-1.json").write_text(
+                json.dumps(
+                    {
+                        "id": "p-1",
+                        "name": "demo",
+                        "projectResources": {"resources": [{"folderUri": "file:///" + str(ws_dir).replace("\\", "/")}]},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            brain_dir = root / "brain"
+            (brain_dir / "c-1").mkdir(parents=True)
+
+            conv_client = _FakeConvClient()
+            agent_api = _FakeAgentApi()
+            registry = ProjectRegistry(proj_dir)
+            reader = TranscriptReader(brain_dir=brain_dir)
+            files_svc = WorkspaceFilesService(registry, brain_dir)
+            fleet = FleetOrchestrator(conv_client, agent_api, reader)
+            desktop = _FakeDesktop()
+
+            async def fake_quota_cmd(cmd, timeout):
+                if cmd[-1] == "usage":
+                    return 0, "Gemini Models\tFive Hour Limit Remaining\t90%\t\n", ""
+                return 0, "gemini-4-neon-high\tGemini 4 Neon (High)\n", ""
+
+            quota = QuotaService(command_runner=fake_quota_cmd)
+            dispatcher = BridgeDispatcher(
+                conv_client=conv_client,
+                agent_api=agent_api,
+                project_registry=registry,
+                transcript_reader=reader,
+                fleet_orchestrator=fleet,
+                files_service=files_svc,
+                desktop_controller=desktop,
+                quota_service=quota,
+                hostname="TEST-HOST",
+            )
+
+            # 1. system.status
+            r_status = await dispatcher.handle_rpc("req-1", "system.status", {})
+            self.assertTrue(r_status["ok"])
+            self.assertEqual(r_status["result"]["hostname"], "TEST-HOST")
+            self.assertEqual(r_status["result"]["runningCount"], 1)
+
+            # 2. conversations.create with swarm mode
+            r_create = await dispatcher.handle_rpc(
+                "req-2",
+                "conversations.create",
+                {"projectId": "p-1", "prompt": "refactor api", "mode": "swarm"},
+            )
+            self.assertTrue(r_create["ok"])
+            self.assertEqual(conv_client.last_create["prompt"], [{"text": "/swarm refactor api"}])
+
+            # 3. watch.set updates watched list
+            r_watch = await dispatcher.handle_rpc(
+                "req-3",
+                "watch.set",
+                {"conversationId": "c-1", "conversationIds": ["c-1", "c-2"]},
+            )
+            self.assertTrue(r_watch["ok"])
+            self.assertEqual(dispatcher.watched_conversation_ids, ["c-1", "c-2"])
+
+            await dispatcher.handle_rpc("req-3b", "watch.set", {"conversationId": None})
+            self.assertEqual(dispatcher.watched_conversation_ids, [])
+
+            # 4. desktop.stream toggles state & wake event
+            self.assertFalse(dispatcher.desktop_stream_state.enabled)
+            self.assertFalse(dispatcher.desktop_wake_event.is_set())
+            r_stream = await dispatcher.handle_rpc(
+                "req-4",
+                "desktop.stream",
+                {"enabled": True, "fps": 2.0, "quality": 60, "maxWidth": 960},
+            )
+            self.assertTrue(r_stream["ok"])
+            self.assertTrue(dispatcher.desktop_stream_state.enabled)
+            self.assertEqual(dispatcher.desktop_stream_state.fps, 2.0)
+            self.assertTrue(dispatcher.desktop_wake_event.is_set())
+
+            await dispatcher.handle_rpc("req-4b", "desktop.stream", {"enabled": False})
+            self.assertFalse(dispatcher.desktop_stream_state.enabled)
+            self.assertFalse(dispatcher.desktop_wake_event.is_set())
+
+            # 5. Unknown RPC method returns clean structured error
+            r_unk = await dispatcher.handle_rpc("req-5", "nonexistent.method", {})
+            self.assertFalse(r_unk["ok"])
+            self.assertEqual(r_unk["error"]["code"], "METHOD_NOT_FOUND")
+
+            # 6. Sensitive file blocked error propagates error code
+            r_sec = await dispatcher.handle_rpc(
+                "req-6",
+                "files.read",
+                {"scope": "workspace", "projectId": "p-1", "relPath": ".env"},
+            )
+            self.assertFalse(r_sec["ok"])
+            self.assertEqual(r_sec["error"]["code"], "SENSITIVE_FILE_BLOCKED")
+
+    def test_static_guard_forbids_cv2_and_pyautogui_imports(self) -> None:
+        pkg_dir = BRIDGE_DIR / "agy_bridge"
+        self.assertTrue(pkg_dir.exists(), "agy_bridge package directory must exist")
+        forbidden = {"cv2", "pyautogui"}
+        for py_file in pkg_dir.rglob("*.py"):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".")[0]
+                        self.assertNotIn(top, forbidden, f"Forbidden import {top} in {py_file}")
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    top = node.module.split(".")[0]
+                    self.assertNotIn(top, forbidden, f"Forbidden import {top} in {py_file}")
+
+    def test_protocol_all_19_rpc_methods_registered_and_main_wires_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = BridgeConfig(
+                relay_ws_url="ws://127.0.0.1:0/ws/bridge",
+                bridge_token="tok-1",
+                bridge_id="win-test",
+                hostname="TEST-PC",
+                ls_address="localhost:16305",
+                csrf_token="csrf-1",
+                agentapi_exe="agentapi",
+                app_data_dir=root / "app",
+                projects_dir=root / "projects",
+                thought_cache_db=root / "cache.db",
+                pid_file=root / "bridge.pid",
+                config_path=root / "bridge-config.json",
+            )
+            runner = bridge_main.build_runner(cfg)
+            expected_methods = {
+                "system.status",
+                "system.quota",
+                "projects.list",
+                "conversations.list",
+                "conversations.get",
+                "conversations.create",
+                "conversations.send",
+                "conversations.update",
+                "conversations.delete",
+                "fleet.launch",
+                "fleet.broadcast",
+                "fleet.synthesize",
+                "files.list",
+                "files.read",
+                "files.upload",
+                "desktop.snapshot",
+                "desktop.control",
+                "desktop.arm",
+                "watch.set",
+                "desktop.stream",
+            }
+            self.assertEqual(set(runner.dispatcher._handlers.keys()), expected_methods)
+
+    async def test_runner_enforces_wss_sanitizes_log_url_disarms_on_reset_and_caps_concurrency(self) -> None:
+        from agy_bridge.runner import sanitize_url_for_log, validate_relay_ws_url
+
+        # WSS enforcement: non-loopback ws:// rejected, wss:// and loopback ws:// allowed
+        self.assertEqual(validate_relay_ws_url("wss://agy.example.com/ws/bridge"), "wss://agy.example.com/ws/bridge")
+        self.assertEqual(validate_relay_ws_url("ws://127.0.0.1:8790/ws/bridge"), "ws://127.0.0.1:8790/ws/bridge")
+        self.assertEqual(validate_relay_ws_url("ws://localhost:8790/ws/bridge"), "ws://localhost:8790/ws/bridge")
+        for bad_url in ("ws://agy.example.com/ws/bridge", "ws://10.0.0.5:8790/ws/bridge", "http://127.0.0.1:8790"):
+            with self.assertRaises(ValueError):
+                validate_relay_ws_url(bad_url)
+
+        # Log URL sanitization strips credentials & query strings
+        self.assertEqual(
+            sanitize_url_for_log("wss://user:pass@agy.example.com:443/ws/bridge?token=secret123#frag"),
+            "wss://agy.example.com:443/ws/bridge",
+        )
+
+        # desktop.arm & disarm on reset_live_streams
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctrl = DesktopController(screen_backend=None, input_backend=None)
+            dispatcher = BridgeDispatcher(
+                conv_client=_FakeConvClient(),
+                agent_api=_FakeAgentApi(),
+                project_registry=ProjectRegistry(root / "projects"),
+                transcript_reader=TranscriptReader(brain_dir=root / "brain"),
+                fleet_orchestrator=FleetOrchestrator(_FakeConvClient(), _FakeAgentApi(), TranscriptReader(root / "brain")),
+                files_service=WorkspaceFilesService(ProjectRegistry(root / "projects"), root / "brain"),
+                desktop_controller=ctrl,
+                quota_service=QuotaService(command_runner=lambda c, t: asyncio.sleep(0, result=(0, "", ""))),
+                hostname="TEST",
+            )
+            self.assertFalse(ctrl.is_armed)
+            arm_res = await dispatcher.handle_rpc("a1", "desktop.arm", {"armed": True, "ttlSec": 120})
+            self.assertTrue(arm_res["ok"])
+            self.assertTrue(ctrl.is_armed)
+            dispatcher.reset_live_streams()
+            self.assertFalse(ctrl.is_armed)
+
+            # Concurrency semaphore verification
+            cfg = BridgeConfig(
+                relay_ws_url="ws://127.0.0.1:8790/ws/bridge",
+                bridge_token="tok",
+                bridge_id="b1",
+                hostname="H",
+                ls_address="localhost:16305",
+                csrf_token="c",
+                agentapi_exe="agentapi",
+                app_data_dir=root,
+                projects_dir=root / "projects",
+                thought_cache_db=root / "c.db",
+                pid_file=root / "b.pid",
+                config_path=root / "cfg.json",
+            )
+            runner = BridgeRunner(cfg, dispatcher, max_concurrent_rpc=2)
+            active = 0
+            peak = 0
+
+            async def slow_rpc(_params):
+                nonlocal active, peak
+                active += 1
+                peak = max(peak, active)
+                await asyncio.sleep(0.05)
+                active -= 1
+                return {"ok": True}
+
+            dispatcher._handlers["test.slow"] = slow_rpc
+
+            class DummyWs:
+                async def send(self, _data):
+                    pass
+
+            await asyncio.gather(
+                *(runner._execute_and_reply(DummyWs(), f"r-{i}", "test.slow", {}) for i in range(6))
+            )
+            self.assertLessEqual(peak, 2)
+
+    async def test_runner_localhost_port0_websocket_roundtrip_and_push_events(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj_dir = root / "projects"
+            proj_dir.mkdir()
+            ws_dir = root / "ws"
+            ws_dir.mkdir()
+            (proj_dir / "p-1.json").write_text(
+                json.dumps(
+                    {
+                        "id": "p-1",
+                        "name": "demo",
+                        "projectResources": {"resources": [{"folderUri": "file:///" + str(ws_dir).replace("\\", "/")}]},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            brain_dir = root / "brain"
+            log_dir = brain_dir / "c-1" / ".system_generated" / "logs"
+            log_dir.mkdir(parents=True)
+            log_file = log_dir / "transcript_full.jsonl"
+            log_file.write_text(
+                json.dumps({"step_index": 0, "source": "USER", "type": "USER_INPUT", "content": "hi"}) + "\n",
+                encoding="utf-8",
+            )
+
+            conv_client = _FakeConvClient()
+            agent_api = _FakeAgentApi()
+            registry = ProjectRegistry(proj_dir)
+            reader = TranscriptReader(brain_dir=brain_dir)
+            files_svc = WorkspaceFilesService(registry, brain_dir)
+            fleet = FleetOrchestrator(conv_client, agent_api, reader)
+            desktop = _FakeDesktop()
+
+            async def fake_quota_cmd(cmd, timeout):
+                return 0, "", ""
+
+            dispatcher = BridgeDispatcher(
+                conv_client=conv_client,
+                agent_api=agent_api,
+                project_registry=registry,
+                transcript_reader=reader,
+                fleet_orchestrator=fleet,
+                files_service=files_svc,
+                desktop_controller=desktop,
+                quota_service=QuotaService(command_runner=fake_quota_cmd),
+                hostname="E2E-HOST",
+            )
+
+            received_auth: list[str] = []
+            received_msgs: list[dict] = []
+            got_hello = asyncio.Event()
+            got_rpc_res = asyncio.Event()
+            got_desktop_frame = asyncio.Event()
+            got_transcript_delta = asyncio.Event()
+
+            async def relay_handler(ws) -> None:
+                auth = ws.request.headers.get("Authorization", "")
+                received_auth.append(auth)
+                async for raw in ws:
+                    msg = json.loads(raw)
+                    received_msgs.append(msg)
+                    if msg.get("type") == "bridge.hello":
+                        got_hello.set()
+                        # Send RPC + watch.set + enable desktop.stream
+                        await ws.send(json.dumps({"type": "rpc.req", "id": "r1", "method": "conversations.list", "params": {}}))
+                        await ws.send(json.dumps({"type": "rpc.req", "id": "auto-w1", "method": "watch.set", "params": {"conversationIds": ["c-1"]}}))
+                        await ws.send(json.dumps({"type": "rpc.req", "id": "auto-d1", "method": "desktop.stream", "params": {"enabled": True, "fps": 5.0}}))
+                    elif msg.get("type") == "rpc.res" and msg.get("id") == "r1":
+                        got_rpc_res.set()
+                    elif msg.get("type") == "event" and msg.get("event") == "desktop.frame":
+                        got_desktop_frame.set()
+                        # Turn off desktop stream once a frame is verified
+                        await ws.send(json.dumps({"type": "rpc.req", "id": "auto-d2", "method": "desktop.stream", "params": {"enabled": False}}))
+                    elif msg.get("type") == "event" and msg.get("event") == "transcript.delta":
+                        got_transcript_delta.set()
+
+            async with websockets.serve(relay_handler, "127.0.0.1", 0) as server:
+                port = server.sockets[0].getsockname()[1]
+                cfg = BridgeConfig(
+                    relay_ws_url=f"ws://127.0.0.1:{port}/ws/bridge",
+                    bridge_token="super-secret-bridge-token",
+                    bridge_id="win-e2e",
+                    hostname="E2E-HOST",
+                    ls_address="localhost:16305",
+                    csrf_token="csrf-1",
+                    agentapi_exe="agentapi",
+                    app_data_dir=root,
+                    projects_dir=proj_dir,
+                    thought_cache_db=root / "cache.db",
+                    pid_file=root / "bridge.pid",
+                    config_path=root / "bridge-config.json",
+                )
+                runner = BridgeRunner(
+                    cfg,
+                    dispatcher,
+                    heartbeat_sec=10.0,
+                    conversations_poll_sec=0.1,
+                    transcript_poll_sec=0.1,
+                )
+                runner_task = asyncio.create_task(runner.run_forever())
+                try:
+                    await asyncio.wait_for(got_hello.wait(), timeout=5.0)
+                    await asyncio.wait_for(got_rpc_res.wait(), timeout=5.0)
+                    await asyncio.wait_for(got_desktop_frame.wait(), timeout=5.0)
+
+                    # Allow tailer to establish initial baseline then append a new transcript line
+                    await asyncio.sleep(0.25)
+                    with log_file.open("a", encoding="utf-8") as fh:
+                        fh.write(
+                            json.dumps(
+                                {
+                                    "step_index": 1,
+                                    "source": "MODEL",
+                                    "type": "PLANNER_RESPONSE",
+                                    "status": "DONE",
+                                    "content": "Live streamed reply!",
+                                }
+                            )
+                            + "\n"
+                        )
+                    await asyncio.wait_for(got_transcript_delta.wait(), timeout=5.0)
+                finally:
+                    runner.stop()
+                    await asyncio.wait_for(runner_task, timeout=5.0)
+
+            self.assertEqual(received_auth, ["Bearer super-secret-bridge-token"])
+            hello_msg = next(m for m in received_msgs if m.get("type") == "bridge.hello")
+            self.assertEqual(hello_msg["bridgeId"], "win-e2e")
+            self.assertTrue(hello_msg["lsConnected"])
+
+            rpc_res = next(m for m in received_msgs if m.get("type") == "rpc.res" and m.get("id") == "r1")
+            self.assertTrue(rpc_res["ok"])
+            self.assertEqual(len(rpc_res["result"]["conversations"]), 1)
+
+            delta_evt = next(
+                m for m in received_msgs if m.get("type") == "event" and m.get("event") == "transcript.delta"
+            )
+            self.assertEqual(delta_evt["data"]["conversationId"], "c-1")
+            self.assertEqual(delta_evt["data"]["steps"][0]["content"], "Live streamed reply!")
+
+
+if __name__ == "__main__":
+    unittest.main()

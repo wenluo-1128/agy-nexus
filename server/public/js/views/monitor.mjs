@@ -1,0 +1,1566 @@
+import { api } from '../api.mjs';
+import { showToast } from '../components/modal.mjs';
+import { clear, createIcon, el, triggerHaptic } from '../dom.mjs';
+
+const QUALITY_PRESETS = [
+  { id: 'eco', label: '省流 640p', short: '640p', maxWidth: 640, quality: 45 },
+  { id: 'std', label: '标准 960p', short: '960p', maxWidth: 960, quality: 58 },
+  { id: 'hd', label: '清晰 1280p', short: '1280p', maxWidth: 1280, quality: 72 },
+];
+
+const FPS_OPTIONS = [1, 2, 3];
+
+const HOTKEYS = [
+  { label: 'Enter', payload: { action: 'key', key: 'Return' } },
+  { label: 'Esc', payload: { action: 'key', key: 'Escape' } },
+  { label: 'Tab', payload: { action: 'key', key: 'Tab' } },
+  { label: '⌫', payload: { action: 'key', key: 'BackSpace' } },
+  { label: 'Ctrl+C', payload: { action: 'hotkey', keys: ['ctrl', 'c'] } },
+  { label: 'Ctrl+V', payload: { action: 'hotkey', keys: ['ctrl', 'v'] } },
+  { label: 'Ctrl+Z', payload: { action: 'hotkey', keys: ['ctrl', 'z'] } },
+  { label: 'Alt+Tab', payload: { action: 'hotkey', keys: ['alt', 'tab'] } },
+  { label: 'Win', payload: { action: 'key', key: 'Win' } },
+  { label: '↑', payload: { action: 'key', key: 'Up' } },
+  { label: '↓', payload: { action: 'key', key: 'Down' } },
+];
+
+function computeNormalizedCoords(viewportEl, imgEl, clientX, clientY) {
+  const vpRect = viewportEl.getBoundingClientRect();
+  const rect = imgEl.getBoundingClientRect();
+  const targetRect = rect.width > 0 && rect.height > 0 ? rect : vpRect;
+  if (targetRect.width <= 0 || targetRect.height <= 0) return null;
+
+  const natW = imgEl.naturalWidth || 16;
+  const natH = imgEl.naturalHeight || 9;
+  const boxRatio = targetRect.width / targetRect.height;
+  const imgRatio = natW / natH;
+
+  let drawW = targetRect.width;
+  let drawH = targetRect.height;
+  let offX = 0;
+  let offY = 0;
+
+  if (imgRatio > boxRatio) {
+    drawH = targetRect.width / imgRatio;
+    offY = (targetRect.height - drawH) / 2;
+  } else {
+    drawW = targetRect.height * imgRatio;
+    offX = (targetRect.width - drawW) / 2;
+  }
+
+  const x = (clientX - targetRect.left - offX) / drawW;
+  const y = (clientY - targetRect.top - offY) / drawH;
+  if (x < 0 || x > 1 || y < 0 || y > 1) return null;
+
+  return {
+    x: Math.max(0, Math.min(1, Number(x.toFixed(4)))),
+    y: Math.max(0, Math.min(1, Number(y.toFixed(4)))),
+    relPxX: clientX - vpRect.left,
+    relPxY: clientY - vpRect.top,
+  };
+}
+
+function formatLeaseRemaining(expiresAt) {
+  if (!expiresAt) return '触控已解锁 · 10分钟内有效';
+  const ts = typeof expiresAt === 'number' ? expiresAt : Date.parse(expiresAt);
+  if (!Number.isFinite(ts)) return '触控已解锁 · 10分钟内有效';
+  const remSec = Math.max(0, Math.floor((ts - Date.now()) / 1000));
+  if (remSec <= 0) return '触控租约已到期';
+  const mins = Math.ceil(remSec / 60);
+  if (remSec < 60) return `触控已解锁 · 剩余 ${remSec} 秒`;
+  return `触控已解锁 · ${mins}分钟内有效`;
+}
+
+function makeCaptureFilename() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  return `desktop-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.jpg`;
+}
+
+export function createMonitorView({ store, actions }) {
+  const root = el('div', { className: 'page-scroll' });
+  const container = el('div', { className: 'page-container is-wide' });
+  root.appendChild(container);
+
+  const local = {
+    controlMode: 'direct', // 'direct' | 'trackpad'
+    tapAction: 'click', // 'click' | 'dblclick' | 'rclick'
+    cursorX: 0.5,
+    cursorY: 0.5,
+    lastMoveSentAt: 0,
+    lastFrameTs: 0,
+    popoverOpen: false,
+    lockBusy: false,
+    captureBusy: false,
+    leaseTimer: null,
+    isFullscreen: false,
+    fsLandscape: true,
+    fsHudCollapsed: false,
+    fsKeyboardOpen: false,
+    zoom: 1,
+    panX: 0,
+    panY: 0,
+    prevStreamPreset: null,
+  };
+
+  const imgEl = el('img', {
+    className: 'monitor-img',
+    alt: 'Windows 桌面实时画面',
+    draggable: 'false',
+    style: { display: 'none' },
+  });
+  const emptyOverlay = el(
+    'div',
+    { className: 'empty-state' },
+    el('div', { className: 'empty-icon' }, createIcon('monitor', 22)),
+    el('p', { className: 'empty-title', text: '正在连接桌面画面…' }),
+    el('p', { className: 'empty-desc', text: '仅在查看时低功耗传输，切出页面自动停止。' })
+  );
+  const cursorDot = el('div', {
+    className: 'monitor-cursor-dot',
+    style: { left: '50%', top: '50%', display: 'none' },
+  });
+
+  const viewport = el('div', { className: 'monitor-viewport' }, imgEl, emptyOverlay, cursorDot);
+
+  function spawnRipple(px, py) {
+    const ripple = el('div', {
+      className: 'tap-ripple',
+      style: { left: `${px}px`, top: `${py}px` },
+    });
+    viewport.appendChild(ripple);
+    setTimeout(() => {
+      if (ripple.parentNode) ripple.parentNode.removeChild(ripple);
+    }, 450);
+  }
+
+  function dispatchControl(payload) {
+    const st = store.getState();
+    if (!st.monitorUnlocked) {
+      showToast(
+        local.isFullscreen ? '当前为只读监看，请先点顶部「解锁触控」' : '当前为只读监看，请先点「解锁触控」',
+        { duration: 1800 }
+      );
+      return;
+    }
+    actions.sendDesktopInput(payload);
+  }
+
+  const fsZoomLabel = el('button', {
+    type: 'button',
+    className: 'fs-hud-btn is-zoom-badge',
+    title: '点按重置缩放',
+    text: '1.0×',
+  });
+
+  function applyViewportTransform() {
+    local.zoom = Math.max(1, Math.min(3, Number(local.zoom) || 1));
+    if (local.zoom <= 1.01) {
+      local.zoom = 1;
+      local.panX = 0;
+      local.panY = 0;
+      imgEl.style.transform = '';
+    } else {
+      const vpRect = viewport.getBoundingClientRect();
+      const maxPanX = ((local.zoom - 1) * (vpRect.width || 640)) / 2;
+      const maxPanY = ((local.zoom - 1) * (vpRect.height || 360)) / 2;
+      local.panX = Math.max(-maxPanX, Math.min(maxPanX, local.panX));
+      local.panY = Math.max(-maxPanY, Math.min(maxPanY, local.panY));
+      imgEl.style.transform = `translate(${local.panX.toFixed(1)}px, ${local.panY.toFixed(1)}px) scale(${local.zoom.toFixed(3)})`;
+    }
+    fsZoomLabel.textContent = `${local.zoom.toFixed(1)}×`;
+  }
+
+  function setZoom(nextZoom) {
+    local.zoom = Math.max(1, Math.min(3, Number(nextZoom) || 1));
+    applyViewportTransform();
+  }
+
+  function resetZoom() {
+    local.zoom = 1;
+    local.panX = 0;
+    local.panY = 0;
+    applyViewportTransform();
+  }
+
+  // Direct touch / pinch-zoom / zoomed-pan / mouse interaction on viewport
+  let pressTimer = null;
+  let longPressed = false;
+  let activePointerId = null;
+  const activePointers = new Map();
+  let pinchActive = false;
+  let pinchStartDist = 0;
+  let pinchStartZoom = 1;
+  let pinchLastMidX = 0;
+  let pinchLastMidY = 0;
+  let downX = 0;
+  let downY = 0;
+  let downButton = 0;
+  let lastSingleX = 0;
+  let lastSingleY = 0;
+  let panDragged = false;
+
+  viewport.addEventListener('contextmenu', (ev) => ev.preventDefault());
+  viewport.addEventListener('dragstart', (ev) => ev.preventDefault());
+
+  viewport.addEventListener('pointerdown', (ev) => {
+    const isMouse = ev.pointerType === 'mouse';
+    if (isMouse && ev.button !== 0 && ev.button !== 2) {
+      return;
+    }
+    ev.preventDefault();
+    activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+
+    if (activePointers.size === 2) {
+      clearTimeout(pressTimer);
+      pinchActive = true;
+      panDragged = true;
+      activePointerId = null;
+      const pts = Array.from(activePointers.values());
+      pinchStartDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+      pinchStartZoom = local.zoom;
+      pinchLastMidX = (pts[0].x + pts[1].x) / 2;
+      pinchLastMidY = (pts[0].y + pts[1].y) / 2;
+      return;
+    }
+
+    if (activePointers.size > 2) {
+      clearTimeout(pressTimer);
+      return;
+    }
+
+    const st = store.getState();
+    downX = ev.clientX;
+    downY = ev.clientY;
+    downButton = ev.button || 0;
+    lastSingleX = ev.clientX;
+    lastSingleY = ev.clientY;
+    panDragged = false;
+    pinchActive = false;
+
+    if (!st.monitorUnlocked) {
+      return;
+    }
+    if (local.controlMode !== 'direct') return;
+
+    const coords = computeNormalizedCoords(viewport, imgEl, ev.clientX, ev.clientY);
+    if (!coords) return;
+
+    if (!isMouse || local.zoom > 1.01) {
+      activePointerId = ev.pointerId;
+      try {
+        viewport.setPointerCapture(ev.pointerId);
+      } catch {
+        // ignore if browser declines capture
+      }
+    }
+
+    longPressed = false;
+    clearTimeout(pressTimer);
+    // Touch long-press emits right-click; desktop mice have an actual right button
+    if (!isMouse) {
+      pressTimer = setTimeout(() => {
+        if (panDragged || pinchActive) return;
+        longPressed = true;
+        local.cursorX = coords.x;
+        local.cursorY = coords.y;
+        spawnRipple(coords.relPxX, coords.relPxY);
+        triggerHaptic();
+        dispatchControl({ action: 'rclick', x: coords.x, y: coords.y });
+        showToast('已发送右键点击', { duration: 1200 });
+      }, 520);
+    }
+  });
+
+  viewport.addEventListener('pointermove', (ev) => {
+    if (!activePointers.has(ev.pointerId)) return;
+    activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+
+    if (activePointers.size === 2) {
+      ev.preventDefault();
+      const pts = Array.from(activePointers.values());
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+      const midX = (pts[0].x + pts[1].x) / 2;
+      const midY = (pts[0].y + pts[1].y) / 2;
+      local.zoom = pinchStartZoom * (dist / pinchStartDist);
+      local.panX += midX - pinchLastMidX;
+      local.panY += midY - pinchLastMidY;
+      pinchLastMidX = midX;
+      pinchLastMidY = midY;
+      applyViewportTransform();
+      return;
+    }
+
+    if (activePointers.size === 1 && !pinchActive && local.zoom > 1.01) {
+      const dx = ev.clientX - lastSingleX;
+      const dy = ev.clientY - lastSingleY;
+      lastSingleX = ev.clientX;
+      lastSingleY = ev.clientY;
+      if (Math.hypot(ev.clientX - downX, ev.clientY - downY) > 10) {
+        panDragged = true;
+        clearTimeout(pressTimer);
+      }
+      if (panDragged) {
+        local.panX += dx;
+        local.panY += dy;
+        applyViewportTransform();
+      }
+    }
+  });
+
+  viewport.addEventListener('pointerup', (ev) => {
+    clearTimeout(pressTimer);
+    const isMouse = ev.pointerType === 'mouse';
+    const wasPinch = pinchActive;
+    activePointers.delete(ev.pointerId);
+    if (activePointers.size === 0) {
+      pinchActive = false;
+    }
+
+    if (activePointerId === ev.pointerId) {
+      try {
+        viewport.releasePointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      activePointerId = null;
+    }
+
+    if (wasPinch || activePointers.size > 0 || panDragged || longPressed) return;
+
+    const st = store.getState();
+    if (!st.monitorUnlocked) {
+      if (Math.hypot(ev.clientX - downX, ev.clientY - downY) <= 10) {
+        showToast(
+          local.isFullscreen ? '当前为只读监看，请先点顶部「解锁触控」' : '当前为只读监看，请先点上方「解锁触控」',
+          { duration: 2000 }
+        );
+      }
+      return;
+    }
+    if (local.controlMode !== 'direct') return;
+    const coords = computeNormalizedCoords(viewport, imgEl, ev.clientX, ev.clientY);
+    if (!coords) return;
+
+    local.cursorX = coords.x;
+    local.cursorY = coords.y;
+    spawnRipple(coords.relPxX, coords.relPxY);
+    triggerHaptic();
+    const act = isMouse && (ev.button === 2 || downButton === 2) ? 'rclick' : local.tapAction;
+    dispatchControl({ action: act, x: coords.x, y: coords.y });
+  });
+
+  const handlePointerEnd = (ev) => {
+    clearTimeout(pressTimer);
+    activePointers.delete(ev.pointerId);
+    if (activePointers.size === 0) {
+      pinchActive = false;
+    }
+    if (activePointerId === ev.pointerId) {
+      activePointerId = null;
+    }
+  };
+  viewport.addEventListener('pointercancel', handlePointerEnd);
+
+  viewport.addEventListener(
+    'wheel',
+    (ev) => {
+      if (ev.ctrlKey) {
+        ev.preventDefault();
+        setZoom(local.zoom + (ev.deltaY < 0 ? 0.25 : -0.25));
+        return;
+      }
+      const st = store.getState();
+      if (!st.monitorUnlocked || !local.isFullscreen) return;
+      const coords = computeNormalizedCoords(viewport, imgEl, ev.clientX, ev.clientY);
+      if (!coords) return;
+      ev.preventDefault();
+      dispatchControl({ action: 'scroll', x: coords.x, y: coords.y, dy: ev.deltaY < 0 ? 3 : -3 });
+    },
+    { passive: false }
+  );
+
+  // Toolbar controls
+  const resBadge = el('span', { className: 'muted-sm', style: { fontVariantNumeric: 'tabular-nums' }, text: '' });
+  const lockBtn = el('button', { type: 'button', className: 'lock-pill' });
+  const leaseLabel = el('span', { className: 'lease-meta', style: { display: 'none' } });
+  const modeGroup = el('div', { className: 'seg-group', style: { display: 'none' } });
+  const tapTypeGroup = el('div', { className: 'seg-group', style: { display: 'none' } });
+  const screenGroup = el('div', { className: 'seg-group', style: { display: 'none' } });
+
+  async function selectMonitorScreen(screenId, label = '') {
+    const nextId = String(screenId || '0');
+    const st = store.getState();
+    store.setState({ monitorScreenId: nextId });
+    actions.syncDesktopStream();
+    triggerHaptic();
+    if (label) {
+      showToast(`已切换到${label}`, { duration: 1100 });
+    }
+    try {
+      const snap = await api.desktopSnapshot({
+        maxWidth: st.monitorMaxWidth,
+        quality: st.monitorQuality,
+        screenId: nextId,
+      });
+      if (snap?.jpegBase64) {
+        store.setState({ desktopFrame: snap });
+      }
+    } catch {
+      // stream loop will refresh next tick
+    }
+  }
+
+  // Compact quality/FPS popover
+  const streamTriggerBtn = el('button', {
+    type: 'button',
+    className: 'btn btn-secondary btn-sm',
+  });
+  const qualityGroup = el('div', { className: 'seg-group' });
+  const fpsGroup = el('div', { className: 'seg-group' });
+  const streamPopover = el(
+    'div',
+    { className: 'monitor-popover', style: { display: 'none' } },
+    el('div', { className: 'field' }, el('span', { className: 'field-label', text: '清晰度' }), qualityGroup),
+    el('div', { className: 'field' }, el('span', { className: 'field-label', text: '刷新帧率' }), fpsGroup)
+  );
+  const popoverWrap = el('div', { className: 'monitor-popover-wrap' }, streamTriggerBtn, streamPopover);
+
+  streamTriggerBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    local.popoverOpen = !local.popoverOpen;
+    streamPopover.style.display = local.popoverOpen ? 'flex' : 'none';
+  });
+
+  document.addEventListener('click', (ev) => {
+    if (local.popoverOpen && !popoverWrap.contains(ev.target)) {
+      local.popoverOpen = false;
+      streamPopover.style.display = 'none';
+    }
+  });
+
+  // Killer Feature: Capture Desktop Screenshot -> Upload -> Jump to Chat with Attachment Ready!
+  const captureAskBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'btn btn-secondary btn-sm',
+      onClick: async () => {
+        if (local.captureBusy) return;
+        local.captureBusy = true;
+        captureAskBtn.disabled = true;
+        try {
+          const st = store.getState();
+          showToast('正在截屏并附加到对话…', { duration: 1600 });
+          let jpegBase64 = '';
+          try {
+            const snap = await api.desktopSnapshot({
+              maxWidth: 1280,
+              quality: 78,
+              screenId: st.monitorScreenId || '0',
+            });
+            jpegBase64 = snap?.jpegBase64 || '';
+            if (snap?.jpegBase64) store.setState({ desktopFrame: snap });
+          } catch {
+            jpegBase64 = st.desktopFrame?.jpegBase64 || '';
+          }
+          if (!jpegBase64) {
+            throw new Error('暂未获取到桌面画面，请稍后重试');
+          }
+          const projectId =
+            st.activeConversation?.conversation?.projectId ||
+            st.filterProjectId ||
+            st.projects?.[0]?.id ||
+            '';
+          const filename = makeCaptureFilename();
+          const uploaded = await api.uploadFile({
+            projectId,
+            filename,
+            contentBase64: jpegBase64,
+          });
+          triggerHaptic();
+          if (local.isFullscreen) {
+            exitFullscreen();
+          }
+          actions.attachScreenshotAndOpenChat({
+            name: uploaded.filename || filename,
+            path: uploaded.savedPath || uploaded.relPath || filename,
+            relPath: uploaded.relPath || '',
+            projectId,
+            isImage: true,
+            previewUrl: `data:image/jpeg;base64,${jpegBase64}`,
+          });
+        } catch (err) {
+          showToast(err?.message || '截屏附加失败', { type: 'error' });
+        } finally {
+          local.captureBusy = false;
+          captureAskBtn.disabled = false;
+        }
+      },
+    },
+    createIcon('camera', 14),
+    el('span', { text: '截屏问 AI' })
+  );
+
+  const snapshotBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'icon-btn is-compact',
+      title: '单帧刷新',
+      'aria-label': '单帧刷新',
+      onClick: async () => {
+        snapshotBtn.disabled = true;
+        try {
+          const st = store.getState();
+          const frame = await api.desktopSnapshot({
+            maxWidth: st.monitorMaxWidth,
+            quality: st.monitorQuality,
+            screenId: st.monitorScreenId || '0',
+          });
+          store.setState({ desktopFrame: frame });
+          showToast('已刷新单帧画面', { duration: 1200 });
+        } catch (err) {
+          showToast(err?.message || '获取截屏失败', { type: 'error' });
+        } finally {
+          snapshotBtn.disabled = false;
+        }
+      },
+    },
+    createIcon('refresh', 15)
+  );
+
+  // Trackpad + Quick text + Hotkeys (HIDDEN when Locked!)
+  let padDragging = false;
+  let padMoved = false;
+  let lastPadX = 0;
+  let lastPadY = 0;
+
+  const trackpadSurface = el(
+    'div',
+    { className: 'trackpad-surface' },
+    el('strong', { text: '精准触控板' }),
+    el('span', { text: '单指滑动移动光标 · 轻点左键点击' })
+  );
+
+  trackpadSurface.addEventListener('pointerdown', (ev) => {
+    if (!store.getState().monitorUnlocked) return;
+    padDragging = true;
+    padMoved = false;
+    lastPadX = ev.clientX;
+    lastPadY = ev.clientY;
+    trackpadSurface.setPointerCapture(ev.pointerId);
+  });
+
+  trackpadSurface.addEventListener('pointermove', (ev) => {
+    if (!padDragging || !store.getState().monitorUnlocked) return;
+    const dx = ev.clientX - lastPadX;
+    const dy = ev.clientY - lastPadY;
+    if (Math.abs(dx) > 1.5 || Math.abs(dy) > 1.5) padMoved = true;
+    lastPadX = ev.clientX;
+    lastPadY = ev.clientY;
+
+    const rect = trackpadSurface.getBoundingClientRect();
+    const scaleX = 1.35 / Math.max(180, rect.width);
+    const scaleY = 1.35 / Math.max(120, rect.height);
+    local.cursorX = Math.max(0, Math.min(1, local.cursorX + dx * scaleX));
+    local.cursorY = Math.max(0, Math.min(1, local.cursorY + dy * scaleY));
+
+    cursorDot.style.left = `${(local.cursorX * 100).toFixed(2)}%`;
+    cursorDot.style.top = `${(local.cursorY * 100).toFixed(2)}%`;
+
+    const now = Date.now();
+    if (now - local.lastMoveSentAt >= 65) {
+      local.lastMoveSentAt = now;
+      dispatchControl({
+        action: 'move',
+        x: Number(local.cursorX.toFixed(4)),
+        y: Number(local.cursorY.toFixed(4)),
+      });
+    }
+  });
+
+  trackpadSurface.addEventListener('pointerup', (ev) => {
+    if (!padDragging) return;
+    padDragging = false;
+    try {
+      trackpadSurface.releasePointerCapture(ev.pointerId);
+    } catch {
+      // ignore
+    }
+    if (!padMoved && store.getState().monitorUnlocked) {
+      dispatchControl({
+        action: 'click',
+        x: Number(local.cursorX.toFixed(4)),
+        y: Number(local.cursorY.toFixed(4)),
+      });
+    }
+  });
+
+  const trackpadWrap = el('div', { className: 'col-gap', style: { display: 'none' } });
+  const padActionBtns = el(
+    'div',
+    { className: 'pill-strip' },
+    [
+      { label: '左键单击', payload: () => ({ action: 'click', x: local.cursorX, y: local.cursorY }) },
+      { label: '双击', payload: () => ({ action: 'dblclick', x: local.cursorX, y: local.cursorY }) },
+      { label: '右键', payload: () => ({ action: 'rclick', x: local.cursorX, y: local.cursorY }) },
+      { label: '向上滚动', payload: () => ({ action: 'scroll', x: local.cursorX, y: local.cursorY, dy: 3 }) },
+      { label: '向下滚动', payload: () => ({ action: 'scroll', x: local.cursorX, y: local.cursorY, dy: -3 }) },
+    ].map((btnCfg) =>
+      el('button', {
+        type: 'button',
+        className: 'btn btn-secondary btn-sm',
+        text: btnCfg.label,
+        onClick: () => dispatchControl(btnCfg.payload()),
+      })
+    )
+  );
+  trackpadWrap.appendChild(trackpadSurface);
+  trackpadWrap.appendChild(padActionBtns);
+
+  const textInput = el('input', {
+    type: 'text',
+    className: 'input',
+    placeholder: '输入文本直接发送到电脑当前焦点窗口…',
+  });
+  const sendTextBtn = el('button', {
+    type: 'button',
+    className: 'btn btn-primary btn-sm',
+    text: '发送',
+    onClick: () => {
+      const text = textInput.value;
+      if (!text) return;
+      dispatchControl({ action: 'type', text });
+      textInput.value = '';
+      showToast('已发送文本到桌面窗口', { duration: 1200 });
+    },
+  });
+  textInput.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      sendTextBtn.click();
+    }
+  });
+
+  const hotkeyStrip = el('div', { className: 'hotkey-strip' });
+  HOTKEYS.forEach((hk) => {
+    hotkeyStrip.appendChild(
+      el('button', {
+        type: 'button',
+        className: 'hotkey-pill',
+        text: hk.label,
+        onClick: () => dispatchControl(hk.payload),
+      })
+    );
+  });
+
+  const controlsPanel = el(
+    'section',
+    { className: 'card monitor-controls-panel', style: { display: 'none' } },
+    trackpadWrap,
+    el('div', { className: 'row-gap' }, textInput, sendTextBtn),
+    hotkeyStrip
+  );
+
+  // Fullscreen entry/exit buttons + floating HUD (siblings of viewport so taps NEVER leak to desktop)
+  const fsEnterBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'btn btn-secondary btn-sm',
+      title: '放大到全屏操作',
+      'aria-label': '全屏操作',
+      onClick: () => enterFullscreen(),
+    },
+    createIcon('expand', 14),
+    el('span', { text: '全屏' })
+  );
+
+  const viewportExpandBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'viewport-fs-fab',
+      title: '全屏操作',
+      'aria-label': '全屏操作',
+      style: { display: 'none' },
+      onClick: () => enterFullscreen(),
+    },
+    createIcon('expand', 16)
+  );
+
+  const fsLockBtn = el('button', { type: 'button', className: 'fs-hud-btn' });
+  const fsTapBtn = el('button', {
+    type: 'button',
+    className: 'fs-hud-btn',
+    title: '切换点击模式',
+    onClick: () => {
+      const order = ['click', 'dblclick', 'rclick'];
+      const next = order[(order.indexOf(local.tapAction) + 1) % order.length];
+      local.tapAction = next;
+      render(store.getState());
+    },
+  });
+
+  const fsZoomOutBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'fs-hud-btn is-icon',
+      title: '缩小画面',
+      'aria-label': '缩小画面',
+      onClick: () => setZoom(local.zoom - 0.5),
+    },
+    createIcon('minus', 14)
+  );
+  fsZoomLabel.addEventListener('click', () => {
+    resetZoom();
+    showToast('画面已重置 1.0×', { duration: 1000 });
+  });
+  const fsZoomInBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'fs-hud-btn is-icon',
+      title: '放大画面',
+      'aria-label': '放大画面',
+      onClick: () => setZoom(local.zoom + 0.5),
+    },
+    createIcon('plus', 14)
+  );
+
+  const fsKeyboardBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'fs-hud-btn',
+      title: '悬浮输入与快捷键',
+      'aria-label': '悬浮键盘',
+      onClick: () => {
+        local.fsKeyboardOpen = !local.fsKeyboardOpen;
+        render(store.getState());
+        if (local.fsKeyboardOpen) {
+          setTimeout(() => fsKeyInput.focus(), 50);
+        }
+      },
+    },
+    createIcon('keyboard', 14),
+    el('span', { text: '键盘' })
+  );
+
+  const fsRotateBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'fs-hud-btn is-icon',
+      title: '切换横屏 / 竖屏',
+      'aria-label': '旋转屏幕',
+      onClick: () => toggleFsOrientation(),
+    },
+    createIcon('rotate', 14)
+  );
+
+  const fsCaptureBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'fs-hud-btn is-icon',
+      title: '截屏问 AI',
+      'aria-label': '截屏问 AI',
+      onClick: () => captureAskBtn.click(),
+    },
+    createIcon('camera', 14)
+  );
+
+  const fsHideHudBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'fs-hud-btn is-icon',
+      title: '收起控制条',
+      'aria-label': '收起控制条',
+      onClick: () => {
+        local.fsHudCollapsed = true;
+        local.fsKeyboardOpen = false;
+        render(store.getState());
+      },
+    },
+    createIcon('chevronUp', 14)
+  );
+
+  const fsExitBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'fs-hud-btn is-exit',
+      title: '退出全屏',
+      'aria-label': '退出全屏',
+      onClick: () => exitFullscreen(),
+    },
+    createIcon('minimize', 14),
+    el('span', { text: '退出' })
+  );
+
+  const fsScreenBtn = el('button', {
+    type: 'button',
+    className: 'fs-hud-btn',
+    title: '切换电脑显示器',
+    style: { display: 'none' },
+    onClick: () => {
+      const st = store.getState();
+      const screens = st.monitorScreens || [];
+      if (screens.length <= 1) return;
+      const idx = screens.findIndex((s) => s.id === (st.monitorScreenId || '0'));
+      const next = screens[(idx + 1) % screens.length];
+      selectMonitorScreen(next.id, next.label);
+    },
+  });
+
+  const fsHud = el(
+    'div',
+    { className: 'fs-hud', style: { display: 'none' } },
+    fsLockBtn,
+    fsTapBtn,
+    fsScreenBtn,
+    el('span', { className: 'fs-hud-divider' }),
+    fsZoomOutBtn,
+    fsZoomLabel,
+    fsZoomInBtn,
+    el('span', { className: 'fs-hud-divider' }),
+    fsKeyboardBtn,
+    fsRotateBtn,
+    fsCaptureBtn,
+    fsHideHudBtn,
+    fsExitBtn
+  );
+
+  const fsHudRestoreBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'fs-hud-restore',
+      title: '展开全屏控制条',
+      'aria-label': '展开全屏控制条',
+      style: { display: 'none' },
+      onClick: () => {
+        local.fsHudCollapsed = false;
+        render(store.getState());
+      },
+    },
+    createIcon('sliders', 15),
+    el('span', { text: '工具' })
+  );
+
+  const fsKeyInput = el('input', {
+    type: 'text',
+    className: 'fs-key-input',
+    placeholder: '输入文字发送到电脑当前焦点窗口…',
+  });
+  const fsSendTextBtn = el('button', {
+    type: 'button',
+    className: 'btn btn-primary btn-sm',
+    text: '发送',
+    onClick: () => {
+      const text = fsKeyInput.value;
+      if (!text) return;
+      dispatchControl({ action: 'type', text });
+      fsKeyInput.value = '';
+      showToast('已发送文本到桌面窗口', { duration: 1200 });
+    },
+  });
+  fsKeyInput.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      fsSendTextBtn.click();
+    }
+  });
+  const fsHotkeyStrip = el('div', { className: 'hotkey-strip' });
+  HOTKEYS.forEach((hk) => {
+    fsHotkeyStrip.appendChild(
+      el('button', {
+        type: 'button',
+        className: 'fs-hotkey-pill',
+        text: hk.label,
+        onClick: () => dispatchControl(hk.payload),
+      })
+    );
+  });
+  const fsKeyDeck = el(
+    'div',
+    { className: 'fs-key-deck', style: { display: 'none' } },
+    el('div', { className: 'row-gap' }, fsKeyInput, fsSendTextBtn),
+    fsHotkeyStrip
+  );
+
+  // Guard overlay controls from ever leaking pointer events into viewport
+  for (const overlayEl of [viewportExpandBtn, fsHud, fsHudRestoreBtn, fsKeyDeck]) {
+    overlayEl.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+    overlayEl.addEventListener('pointerup', (ev) => ev.stopPropagation());
+  }
+
+  const toolbarEl = el(
+    'div',
+    { className: 'monitor-toolbar' },
+    el('div', { className: 'monitor-group' }, lockBtn, leaseLabel, screenGroup, modeGroup, tapTypeGroup),
+    el('div', { className: 'monitor-group' }, popoverWrap, fsEnterBtn)
+  );
+
+  const stageCard = el(
+    'section',
+    { className: 'card monitor-stage-card' },
+    toolbarEl,
+    viewport,
+    viewportExpandBtn,
+    fsHud,
+    fsHudRestoreBtn,
+    fsKeyDeck
+  );
+
+  function toggleFsOrientation() {
+    local.fsLandscape = !local.fsLandscape;
+    try {
+      window.AgyNative?.setFullscreen?.(true, local.fsLandscape);
+    } catch {
+      // ignore
+    }
+    if (!window.AgyNative?.setFullscreen && screen?.orientation?.lock) {
+      screen.orientation.lock(local.fsLandscape ? 'landscape' : 'portrait').catch(() => {});
+    }
+    showToast(local.fsLandscape ? '已切换横屏模式' : '已切换竖屏模式', { duration: 1200 });
+  }
+
+  function enterFullscreen() {
+    if (local.isFullscreen) return;
+    local.isFullscreen = true;
+    local.fsHudCollapsed = false;
+    local.fsKeyboardOpen = false;
+    local.fsLandscape = window.innerWidth < 960;
+
+    stageCard.classList.add('is-fullscreen');
+    document.body.appendChild(stageCard);
+
+    const st = store.getState();
+    if (st.monitorMaxWidth < 1280) {
+      local.prevStreamPreset = { maxWidth: st.monitorMaxWidth, quality: st.monitorQuality };
+      store.setState({ monitorMaxWidth: 1280, monitorQuality: 72 });
+      actions.syncDesktopStream();
+    }
+
+    if (window.AgyNative && typeof window.AgyNative.setFullscreen === 'function') {
+      try {
+        window.AgyNative.setFullscreen(true, local.fsLandscape);
+      } catch {
+        // ignore
+      }
+    } else {
+      try {
+        stageCard.requestFullscreen?.()?.catch?.(() => {});
+      } catch {
+        // ignore
+      }
+      if (local.fsLandscape && screen?.orientation?.lock) {
+        screen.orientation.lock('landscape').catch(() => {});
+      }
+    }
+
+    resetZoom();
+    triggerHaptic();
+    render(store.getState());
+  }
+
+  function exitFullscreen() {
+    if (!local.isFullscreen) return;
+    local.isFullscreen = false;
+    local.fsHudCollapsed = false;
+    local.fsKeyboardOpen = false;
+    resetZoom();
+
+    stageCard.classList.remove('is-fullscreen');
+    if (stageCard.parentNode !== container) {
+      container.insertBefore(stageCard, controlsPanel);
+    }
+
+    if (local.prevStreamPreset) {
+      const prev = local.prevStreamPreset;
+      local.prevStreamPreset = null;
+      store.setState({ monitorMaxWidth: prev.maxWidth, monitorQuality: prev.quality });
+      actions.syncDesktopStream();
+    }
+
+    if (window.AgyNative && typeof window.AgyNative.setFullscreen === 'function') {
+      try {
+        window.AgyNative.setFullscreen(false, false);
+      } catch {
+        // ignore
+      }
+    } else {
+      if (document.fullscreenElement === stageCard) {
+        try {
+          document.exitFullscreen?.()?.catch?.(() => {});
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        screen?.orientation?.unlock?.();
+      } catch {
+        // ignore
+      }
+    }
+
+    render(store.getState());
+  }
+
+  document.addEventListener('fullscreenchange', () => {
+    if (local.isFullscreen && !window.AgyNative?.setFullscreen && document.fullscreenElement !== stageCard) {
+      exitFullscreen();
+    }
+  });
+
+  window.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && local.isFullscreen) {
+      const tag = String(document.activeElement?.tagName || '').toLowerCase();
+      if (tag !== 'input' && tag !== 'textarea') {
+        exitFullscreen();
+      }
+    }
+  });
+
+  if (typeof window !== 'undefined') {
+    window.__agyExitMonitorFullscreenIfOpen = () => {
+      if (!local.isFullscreen) return false;
+      exitFullscreen();
+      return true;
+    };
+  }
+
+  // Build static shell once
+  container.appendChild(
+    el(
+      'div',
+      { className: 'section-head' },
+      el('h1', { className: 'section-title', text: '桌面监工' }),
+      el('div', { className: 'row-gap' }, resBadge, captureAskBtn, snapshotBtn)
+    )
+  );
+
+  container.appendChild(stageCard);
+
+  container.appendChild(controlsPanel);
+
+  function syncLeaseTimer(unlocked, expiresAt) {
+    if (local.leaseTimer) {
+      clearInterval(local.leaseTimer);
+      local.leaseTimer = null;
+    }
+    if (!unlocked) return;
+    local.leaseTimer = setInterval(() => {
+      const st = store.getState();
+      if (!st.monitorUnlocked) {
+        clearInterval(local.leaseTimer);
+        local.leaseTimer = null;
+        return;
+      }
+      if (st.monitorExpiresAt) {
+        const ts = typeof st.monitorExpiresAt === 'number' ? st.monitorExpiresAt : Date.parse(st.monitorExpiresAt);
+        if (Number.isFinite(ts) && Date.now() >= ts) {
+          store.setState({ monitorUnlocked: false, monitorExpiresAt: null });
+          showToast('触控解锁租约已到期，已自动切回只读', { duration: 2200 });
+          return;
+        }
+      }
+      leaseLabel.textContent = formatLeaseRemaining(st.monitorExpiresAt);
+    }, 15_000);
+  }
+
+  function render(state) {
+    if (local.isFullscreen && state.activeTab !== 'monitor') {
+      exitFullscreen();
+      return;
+    }
+    const unlocked = Boolean(state.monitorUnlocked);
+
+    // Update frame image cleanly without resetting DOM
+    const frame = state.desktopFrame;
+    if (frame && frame.jpegBase64 && frame.ts !== local.lastFrameTs) {
+      local.lastFrameTs = frame.ts;
+      imgEl.src = `data:image/jpeg;base64,${frame.jpegBase64}`;
+      imgEl.style.display = 'block';
+      emptyOverlay.style.display = 'none';
+      resBadge.textContent = `${frame.width || '?'}×${frame.height || '?'}`;
+    } else if (!frame) {
+      imgEl.style.display = 'none';
+      emptyOverlay.style.display = 'flex';
+      resBadge.textContent = state.bridge?.online ? '' : '桌面离线';
+    }
+
+    // Real Server Lease Lock button
+    clear(lockBtn);
+    lockBtn.className = unlocked ? 'lock-pill is-unlocked' : 'lock-pill';
+    lockBtn.disabled = local.lockBusy;
+    lockBtn.appendChild(createIcon(unlocked ? 'unlock' : 'lock', 14));
+    lockBtn.appendChild(
+      el('span', {
+        text: local.lockBusy
+          ? '切换中…'
+          : unlocked
+          ? '锁定触控'
+          : '解锁触控',
+      })
+    );
+    lockBtn.onclick = async () => {
+      if (local.lockBusy) return;
+      local.lockBusy = true;
+      render(store.getState());
+      try {
+        if (store.getState().monitorUnlocked) {
+          await actions.lockDesktop();
+        } else {
+          await actions.unlockDesktop();
+        }
+      } finally {
+        local.lockBusy = false;
+        render(store.getState());
+      }
+    };
+
+    // Fullscreen HUD & quick expand FAB sync
+    viewport.classList.toggle('is-unlocked', unlocked && local.controlMode === 'direct');
+    viewportExpandBtn.style.display = !local.isFullscreen && Boolean(frame && frame.jpegBase64) ? 'inline-flex' : 'none';
+    fsHud.style.display = local.isFullscreen && !local.fsHudCollapsed ? 'inline-flex' : 'none';
+    fsHudRestoreBtn.style.display = local.isFullscreen && local.fsHudCollapsed ? 'inline-flex' : 'none';
+    fsKeyDeck.style.display = local.isFullscreen && local.fsKeyboardOpen ? 'flex' : 'none';
+
+    const screens = Array.isArray(state.monitorScreens) ? state.monitorScreens : [];
+    const activeSid = state.monitorScreenId || '0';
+    if (screens.length > 1) {
+      screenGroup.style.display = 'inline-flex';
+      clear(screenGroup);
+      for (const mon of screens) {
+        screenGroup.appendChild(
+          el('button', {
+            type: 'button',
+            className: activeSid === mon.id ? 'seg-btn is-active' : 'seg-btn',
+            text: mon.label || `屏 ${mon.id}`,
+            onClick: () => {
+              if (activeSid !== mon.id) {
+                selectMonitorScreen(mon.id, mon.label);
+              }
+            },
+          })
+        );
+      }
+      const curMon = screens.find((m) => m.id === activeSid) || screens[0];
+      fsScreenBtn.style.display = 'inline-flex';
+      fsScreenBtn.textContent = curMon?.label || '切换屏';
+    } else {
+      screenGroup.style.display = 'none';
+      fsScreenBtn.style.display = 'none';
+    }
+
+    clear(fsLockBtn);
+    fsLockBtn.className = unlocked ? 'fs-hud-btn is-unlocked' : 'fs-hud-btn';
+    fsLockBtn.disabled = local.lockBusy;
+    fsLockBtn.appendChild(createIcon(unlocked ? 'unlock' : 'lock', 13));
+    fsLockBtn.appendChild(
+      el('span', { text: local.lockBusy ? '切换中' : unlocked ? '已解锁' : '解锁触控' })
+    );
+    fsLockBtn.onclick = lockBtn.onclick;
+
+    const tapLabelMap = { click: '单击', dblclick: '双击', rclick: '右键' };
+    fsTapBtn.style.display = unlocked ? 'inline-flex' : 'none';
+    fsTapBtn.textContent = tapLabelMap[local.tapAction] || '单击';
+    fsKeyboardBtn.className = local.fsKeyboardOpen ? 'fs-hud-btn is-active' : 'fs-hud-btn';
+    fsZoomLabel.textContent = `${local.zoom.toFixed(1)}×`;
+
+    if (unlocked) {
+      leaseLabel.style.display = 'inline';
+      leaseLabel.textContent = formatLeaseRemaining(state.monitorExpiresAt);
+      syncLeaseTimer(true, state.monitorExpiresAt);
+    } else {
+      leaseLabel.style.display = 'none';
+      syncLeaseTimer(false, null);
+    }
+
+    // Compact Quality/FPS Popover trigger label
+    const activePreset =
+      QUALITY_PRESETS.find((q) => q.maxWidth === state.monitorMaxWidth) || QUALITY_PRESETS[1];
+    clear(streamTriggerBtn);
+    streamTriggerBtn.appendChild(createIcon('sliders', 13));
+    streamTriggerBtn.appendChild(el('span', { text: `${activePreset.short} · ${state.monitorFps}fps` }));
+    streamTriggerBtn.appendChild(createIcon('chevronDown', 13));
+
+    clear(qualityGroup);
+    for (const q of QUALITY_PRESETS) {
+      qualityGroup.appendChild(
+        el('button', {
+          type: 'button',
+          className: state.monitorMaxWidth === q.maxWidth ? 'seg-btn is-active' : 'seg-btn',
+          text: q.short,
+          onClick: () => {
+            store.setState({ monitorMaxWidth: q.maxWidth, monitorQuality: q.quality });
+            actions.syncDesktopStream();
+          },
+        })
+      );
+    }
+
+    clear(fpsGroup);
+    for (const fps of FPS_OPTIONS) {
+      fpsGroup.appendChild(
+        el('button', {
+          type: 'button',
+          className: state.monitorFps === fps ? 'seg-btn is-active' : 'seg-btn',
+          text: `${fps}fps`,
+          onClick: () => {
+            store.setState({ monitorFps: fps });
+            actions.syncDesktopStream();
+          },
+        })
+      );
+    }
+
+    // Canvas-first: hide control mode switches & keyboard/trackpad deck when LOCKED!
+    modeGroup.style.display = unlocked ? 'inline-flex' : 'none';
+    tapTypeGroup.style.display = unlocked && local.controlMode === 'direct' ? 'inline-flex' : 'none';
+    controlsPanel.style.display = unlocked ? 'flex' : 'none';
+    trackpadWrap.style.display = unlocked && local.controlMode === 'trackpad' ? 'flex' : 'none';
+    cursorDot.style.display = unlocked && local.controlMode === 'trackpad' ? 'block' : 'none';
+
+    if (unlocked) {
+      clear(modeGroup);
+      for (const mode of [
+        { id: 'direct', label: '直触' },
+        { id: 'trackpad', label: '触控板' },
+      ]) {
+        modeGroup.appendChild(
+          el('button', {
+            type: 'button',
+            className: local.controlMode === mode.id ? 'seg-btn is-active' : 'seg-btn',
+            text: mode.label,
+            onClick: () => {
+              local.controlMode = mode.id;
+              render(store.getState());
+            },
+          })
+        );
+      }
+
+      clear(tapTypeGroup);
+      for (const act of [
+        { id: 'click', label: '单击' },
+        { id: 'dblclick', label: '双击' },
+        { id: 'rclick', label: '右键' },
+      ]) {
+        tapTypeGroup.appendChild(
+          el('button', {
+            type: 'button',
+            className: local.tapAction === act.id ? 'seg-btn is-active' : 'seg-btn',
+            text: act.label,
+            onClick: () => {
+              local.tapAction = act.id;
+              render(store.getState());
+            },
+          })
+        );
+      }
+    }
+  }
+
+  return { root, render };
+}
+
+export function createPipWidget({ store, actions }) {
+  let lastTs = 0;
+  let dragging = false;
+  let startX = 0;
+  let startY = 0;
+  let origRight = 16;
+  let origBottom = 84;
+  let resizingMode = ''; // 'tl' | 'br'
+  let resizeStartX = 0;
+  let resizeStartW = 240;
+  let resizeStartRight = 16;
+  let resizeStartBottom = 84;
+  let resizeStartH = 170;
+
+  const isDesktopInitial = typeof window !== 'undefined' && window.innerWidth >= 960;
+  const presets = isDesktopInitial
+    ? [
+        { label: '小', width: 220 },
+        { label: '中', width: 340 },
+        { label: '大', width: 480 },
+      ]
+    : [
+        { label: '小', width: 200 },
+        { label: '中', width: 280 },
+        { label: '大', width: 360 },
+      ];
+
+  let currentWidth = store.getState().pipWidth || (isDesktopInitial ? 280 : 220);
+
+  const img = el('img', { alt: '桌面画中画预览', draggable: 'false', style: { display: 'none' } });
+  const placeholder = el('span', { className: 'muted-sm', text: '正在拉取桌面画面…' });
+
+  const sizeBtn = el('button', {
+    type: 'button',
+    className: 'pip-size-btn',
+    title: '一键切换浮窗大小（也可拖拽四角缩放）',
+  });
+
+  const pipScreenBtn = el('button', {
+    type: 'button',
+    className: 'pip-size-btn',
+    title: '切换显示器',
+    style: { display: 'none' },
+    onClick: async (ev) => {
+      ev.stopPropagation();
+      const st = store.getState();
+      const screens = st.monitorScreens || [];
+      if (screens.length <= 1) return;
+      const idx = screens.findIndex((s) => s.id === (st.monitorScreenId || '0'));
+      const next = screens[(idx + 1) % screens.length];
+      store.setState({ monitorScreenId: next.id });
+      actions.syncDesktopStream();
+      showToast(`浮窗已切换到${next.label}`, { duration: 1000 });
+      try {
+        const snap = await api.desktopSnapshot({ maxWidth: 960, quality: 58, screenId: next.id });
+        if (snap?.jpegBase64) store.setState({ desktopFrame: snap });
+      } catch {
+        // stream will deliver
+      }
+    },
+  });
+
+  const expandBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'icon-btn is-compact',
+      style: { width: '24px', height: '24px' },
+      title: '放大监看',
+      'aria-label': '放大监看',
+      onClick: (ev) => {
+        ev.stopPropagation();
+        actions.switchTab('monitor');
+      },
+    },
+    createIcon('expand', 13)
+  );
+
+  const closeBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'icon-btn is-compact',
+      style: { width: '24px', height: '24px' },
+      title: '关闭画中画',
+      'aria-label': '关闭画中画',
+      onClick: (ev) => {
+        ev.stopPropagation();
+        store.setState({ pipOpen: false });
+        actions.syncDesktopStream();
+      },
+    },
+    createIcon('close', 13)
+  );
+
+  const bar = el(
+    'div',
+    { className: 'pip-bar' },
+    el(
+      'span',
+      { className: 'row-gap', style: { gap: '5px', minWidth: '0', overflow: 'hidden' } },
+      el('span', { className: 'status-dot is-pulse' }),
+      el('span', { text: '画中画', style: { whiteSpace: 'nowrap' } })
+    ),
+    el('div', { className: 'row-gap', style: { gap: '3px', flexShrink: '0' } }, pipScreenBtn, sizeBtn, expandBtn, closeBtn)
+  );
+
+  const tlHandle = el('div', {
+    className: 'pip-resize-handle pip-resize-tl',
+    title: '拖拽调整浮窗大小',
+    'aria-label': '拖拽调整浮窗大小',
+  });
+  const brHandle = el('div', {
+    className: 'pip-resize-handle pip-resize-br',
+    title: '拖拽调整浮窗大小',
+    'aria-label': '拖拽调整浮窗大小',
+  });
+
+  const stage = el(
+    'div',
+    {
+      className: 'pip-stage',
+      onClick: () => actions.switchTab('monitor'),
+    },
+    img,
+    placeholder
+  );
+
+  const widget = el(
+    'div',
+    { className: 'pip-widget', style: { display: 'none', width: `${currentWidth}px` } },
+    tlHandle,
+    bar,
+    stage,
+    brHandle
+  );
+
+  function syncSizeBtnLabel(w) {
+    const label = w >= 410 ? '大' : w >= 290 ? '中' : '小';
+    sizeBtn.textContent = label;
+  }
+
+  function applyPipWidth(nextW, { syncStream = true } = {}) {
+    const maxW = Math.max(220, Math.min(720, window.innerWidth - 16));
+    const clamped = Math.max(180, Math.min(maxW, Math.round(nextW)));
+    const prevLarge = currentWidth >= 320;
+    const nextLarge = clamped >= 320;
+    currentWidth = clamped;
+    widget.style.width = `${clamped}px`;
+    syncSizeBtnLabel(clamped);
+
+    // Keep widget cleanly inside viewport if right/bottom was set
+    const rect = widget.getBoundingClientRect();
+    if (rect.width > 0) {
+      if (rect.left < 8) {
+        widget.style.right = `${Math.max(8, window.innerWidth - clamped - 8)}px`;
+      }
+      if (rect.top < 8) {
+        widget.style.bottom = `${Math.max(8, window.innerHeight - widget.offsetHeight - 8)}px`;
+      }
+    }
+
+    try {
+      localStorage.setItem('agy_pip_width', String(clamped));
+    } catch {
+      // ignore
+    }
+    store.setState({ pipWidth: clamped });
+    if (syncStream && prevLarge !== nextLarge) {
+      actions.syncDesktopStream();
+    }
+  }
+  syncSizeBtnLabel(currentWidth);
+
+  sizeBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    const maxAllowed = Math.max(220, window.innerWidth - 20);
+    const usable = presets.map((p) => ({ ...p, width: Math.min(p.width, maxAllowed) }));
+    const next = usable.find((p) => p.width > currentWidth + 16) || usable[0];
+    applyPipWidth(next.width);
+    triggerHaptic();
+  });
+
+  function beginResize(mode, ev) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    resizingMode = mode;
+    resizeStartX = ev.clientX;
+    const rect = widget.getBoundingClientRect();
+    resizeStartW = rect.width || currentWidth;
+    resizeStartH = rect.height || 170;
+    resizeStartRight = window.innerWidth - rect.right;
+    resizeStartBottom = window.innerHeight - rect.bottom;
+    ev.currentTarget.setPointerCapture(ev.pointerId);
+  }
+
+  function moveResize(ev) {
+    if (!resizingMode) return;
+    const dx = ev.clientX - resizeStartX;
+    const maxW = Math.max(220, Math.min(720, window.innerWidth - 16));
+    if (resizingMode === 'tl') {
+      const targetW = Math.max(180, Math.min(maxW, resizeStartW - dx));
+      applyPipWidth(targetW, { syncStream: false });
+    } else if (resizingMode === 'br') {
+      const targetW = Math.max(180, Math.min(maxW, resizeStartW + dx));
+      const actualDx = targetW - resizeStartW;
+      const nextRight = Math.max(8, resizeStartRight - actualDx);
+      applyPipWidth(targetW, { syncStream: false });
+      const newH = widget.offsetHeight || resizeStartH;
+      const nextBottom = Math.max(8, resizeStartBottom - (newH - resizeStartH));
+      widget.style.right = `${nextRight}px`;
+      widget.style.bottom = `${nextBottom}px`;
+    }
+  }
+
+  function endResize(ev) {
+    if (!resizingMode) return;
+    resizingMode = '';
+    try {
+      ev.currentTarget.releasePointerCapture(ev.pointerId);
+    } catch {
+      // ignore
+    }
+    actions.syncDesktopStream();
+  }
+
+  tlHandle.addEventListener('pointerdown', (ev) => beginResize('tl', ev));
+  tlHandle.addEventListener('pointermove', moveResize);
+  tlHandle.addEventListener('pointerup', endResize);
+  tlHandle.addEventListener('pointercancel', endResize);
+
+  brHandle.addEventListener('pointerdown', (ev) => beginResize('br', ev));
+  brHandle.addEventListener('pointermove', moveResize);
+  brHandle.addEventListener('pointerup', endResize);
+  brHandle.addEventListener('pointercancel', endResize);
+
+  bar.addEventListener('pointerdown', (ev) => {
+    if (ev.target.closest('button')) return;
+    dragging = true;
+    startX = ev.clientX;
+    startY = ev.clientY;
+    const rect = widget.getBoundingClientRect();
+    origRight = window.innerWidth - rect.right;
+    origBottom = window.innerHeight - rect.bottom;
+    bar.setPointerCapture(ev.pointerId);
+  });
+
+  bar.addEventListener('pointermove', (ev) => {
+    if (!dragging) return;
+    const dx = ev.clientX - startX;
+    const dy = ev.clientY - startY;
+    const nextRight = Math.max(8, Math.min(window.innerWidth - widget.offsetWidth - 8, origRight - dx));
+    const nextBottom = Math.max(8, Math.min(window.innerHeight - widget.offsetHeight - 8, origBottom - dy));
+    widget.style.right = `${nextRight}px`;
+    widget.style.bottom = `${nextBottom}px`;
+  });
+
+  bar.addEventListener('pointerup', (ev) => {
+    if (!dragging) return;
+    dragging = false;
+    try {
+      bar.releasePointerCapture(ev.pointerId);
+    } catch {
+      // ignore
+    }
+  });
+
+  function render(state) {
+    const visible = Boolean(state.pipOpen && state.activeTab !== 'monitor');
+    widget.style.display = visible ? 'block' : 'none';
+    if (!visible) return;
+
+    const screens = Array.isArray(state.monitorScreens) ? state.monitorScreens : [];
+    if (screens.length > 1) {
+      const activeSid = state.monitorScreenId || '0';
+      const curMon = screens.find((m) => m.id === activeSid) || screens[0];
+      pipScreenBtn.style.display = 'inline-flex';
+      pipScreenBtn.textContent = curMon?.label || `屏${activeSid}`;
+    } else {
+      pipScreenBtn.style.display = 'none';
+    }
+
+    const frame = state.desktopFrame;
+    if (frame && frame.jpegBase64 && frame.ts !== lastTs) {
+      lastTs = frame.ts;
+      img.src = `data:image/jpeg;base64,${frame.jpegBase64}`;
+      img.style.display = 'block';
+      placeholder.style.display = 'none';
+    }
+  }
+
+  return { root: widget, render };
+}
