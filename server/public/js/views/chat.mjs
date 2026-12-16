@@ -12,6 +12,8 @@ import {
   getGreetingByHour,
   groupModelsByFamily,
   groupTimelineItems,
+  isCancellingState,
+  isLikelyChinese,
   isRasterImageName,
   isRunningState,
   parseUserMessageAttachments,
@@ -38,6 +40,59 @@ function guessSafeRasterMime(file) {
   if (name.endsWith('.gif')) return 'image/gif';
   if (name.endsWith('.bmp')) return 'image/bmp';
   return '';
+}
+
+function encodeFloatChunksToWavBase64(chunks, inputSampleRate, targetRate = 16000) {
+  let totalLen = 0;
+  for (let i = 0; i < chunks.length; i += 1) totalLen += chunks[i].length;
+  if (!totalLen) return '';
+
+  const merged = new Float32Array(totalLen);
+  let offset = 0;
+  for (let i = 0; i < chunks.length; i += 1) {
+    merged.set(chunks[i], offset);
+    offset += chunks[i].length;
+  }
+
+  const ratio = Math.max(1, (Number(inputSampleRate) || targetRate) / targetRate);
+  const outLen = Math.max(1, Math.floor(totalLen / ratio));
+  const buf = new ArrayBuffer(44 + outLen * 2);
+  const view = new DataView(buf);
+
+  const writeStr = (pos, str) => {
+    for (let i = 0; i < str.length; i += 1) view.setUint8(pos + i, str.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + outLen * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, targetRate, true);
+  view.setUint32(28, targetRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, outLen * 2, true);
+
+  for (let i = 0; i < outLen; i += 1) {
+    const srcPos = i * ratio;
+    const i0 = Math.min(totalLen - 1, Math.floor(srcPos));
+    const i1 = Math.min(totalLen - 1, i0 + 1);
+    const frac = srcPos - i0;
+    const sample = merged[i0] + (merged[i1] - merged[i0]) * frac;
+    const clamped = Math.max(-1, Math.min(1, sample));
+    view.setInt16(44 + i * 2, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
+  }
+
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  const CHUNK = 8192;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(bin);
 }
 
 function buildLocalImagePreviewUrl(file, contentBase64) {
@@ -695,6 +750,9 @@ export function createConversationListPanel({
     };
   }
 
+  let lastPillSig = '';
+  let lastListSig = '';
+
   function render(state) {
     if (searchInput.value !== (state.searchQuery || '')) {
       searchInput.value = state.searchQuery || '';
@@ -712,58 +770,63 @@ export function createConversationListPanel({
       if (items.length > 0) root._consumeQueuedAttachments(items);
     }
 
-    // Filter pills
-    clear(pillStrip);
     const runningCount = countRunningConversations(state.conversations);
+    const projectsSig = (state.projects || []).map((p) => `${p.id}:${p.name || ''}`).join('|');
+    const pillSig = `${state.filterProjectId || ''}|${state.runningOnly ? 1 : 0}|${state.includeArchived ? 1 : 0}|${runningCount}|${projectsSig}`;
 
-    pillStrip.appendChild(
-      el('button', {
-        type: 'button',
-        className: !state.filterProjectId && !state.runningOnly ? 'filter-pill is-active' : 'filter-pill',
-        text: '全部',
-        onClick: () => store.setState({ filterProjectId: '', runningOnly: false }),
-      })
-    );
+    if (pillSig !== lastPillSig) {
+      lastPillSig = pillSig;
+      clear(pillStrip);
 
-    pillStrip.appendChild(
-      el(
-        'button',
-        {
-          type: 'button',
-          className: state.runningOnly ? 'filter-pill is-active' : 'filter-pill',
-          onClick: () => store.setState((prev) => ({ runningOnly: !prev.runningOnly })),
-        },
-        el('span', { className: runningCount > 0 ? 'status-dot is-pulse' : 'status-dot' }),
-        el('span', { text: `运行中${runningCount > 0 ? ` ${runningCount}` : ''}` })
-      )
-    );
-
-    for (const proj of state.projects || []) {
       pillStrip.appendChild(
         el('button', {
           type: 'button',
-          className: state.filterProjectId === proj.id ? 'filter-pill is-active' : 'filter-pill',
-          text: proj.name || proj.id,
-          onClick: () =>
-            store.setState((prev) => ({
-              filterProjectId: prev.filterProjectId === proj.id ? '' : proj.id,
-            })),
+          className: !state.filterProjectId && !state.runningOnly ? 'filter-pill is-active' : 'filter-pill',
+          text: '全部',
+          onClick: () => store.setState({ filterProjectId: '', runningOnly: false }),
+        })
+      );
+
+      pillStrip.appendChild(
+        el(
+          'button',
+          {
+            type: 'button',
+            className: state.runningOnly ? 'filter-pill is-active' : 'filter-pill',
+            onClick: () => store.setState((prev) => ({ runningOnly: !prev.runningOnly })),
+          },
+          el('span', { className: runningCount > 0 ? 'status-dot is-pulse' : 'status-dot' }),
+          el('span', { text: `运行中${runningCount > 0 ? ` ${runningCount}` : ''}` })
+        )
+      );
+
+      for (const proj of state.projects || []) {
+        pillStrip.appendChild(
+          el('button', {
+            type: 'button',
+            className: state.filterProjectId === proj.id ? 'filter-pill is-active' : 'filter-pill',
+            text: proj.name || proj.id,
+            onClick: () =>
+              store.setState((prev) => ({
+                filterProjectId: prev.filterProjectId === proj.id ? '' : proj.id,
+              })),
+          })
+        );
+      }
+
+      pillStrip.appendChild(
+        el('button', {
+          type: 'button',
+          className: state.includeArchived ? 'filter-pill is-active' : 'filter-pill',
+          text: '含归档',
+          onClick: () => {
+            const next = !state.includeArchived;
+            store.setState({ includeArchived: next });
+            actions.refreshConversations({ includeArchived: next });
+          },
         })
       );
     }
-
-    pillStrip.appendChild(
-      el('button', {
-        type: 'button',
-        className: state.includeArchived ? 'filter-pill is-active' : 'filter-pill',
-        text: '含归档',
-        onClick: () => {
-          const next = !state.includeArchived;
-          store.setState({ includeArchived: next });
-          actions.refreshConversations({ includeArchived: next });
-        },
-      })
-    );
 
     const visible = filterConversations(state.conversations, {
       projectId: state.filterProjectId,
@@ -771,6 +834,22 @@ export function createConversationListPanel({
       search: state.searchQuery,
       includeArchived: state.includeArchived,
     });
+
+    const fleetsSig = (state.fleets || [])
+      .map((f) => `${f.id}:${f.synthesizerConversationId || ''}:${(f.agents || []).map((a) => a.conversationId || '').join(',')}`)
+      .join(';');
+    const timeBucket = Math.floor(Date.now() / 30000);
+    const rowsSig = visible
+      .map(
+        (c) =>
+          `${c.id}:${c.runState || ''}:${c.pinned ? 1 : 0}:${c.starred ? 1 : 0}:${c.title || ''}:${c.summary || ''}:${c.updateTime || c.createTime || ''}:${c.childCount || 0}:${c.role || ''}:${c.projectName || ''}`
+      )
+      .join('|');
+    const listSig = `${state.activeConversationId || ''}|${state.bridge?.online ? 1 : 0}|${fleetsSig}|${timeBucket}|${rowsSig}`;
+    if (listSig === lastListSig) {
+      return;
+    }
+    lastListSig = listSig;
 
     clear(listHost);
 
@@ -905,6 +984,9 @@ function formatToolPayload(tool) {
 }
 
 function computeTimelineItemSig(item) {
+  if (item.kind === 'load-older') {
+    return `older|${item.loading ? 1 : 0}|${item.totalSteps || 0}|${item.shownCount || 0}`;
+  }
   if (item.kind === 'checkpoint') {
     return `ckpt|${item.step?.stepIndex ?? item.key}`;
   }
@@ -924,11 +1006,13 @@ function computeTimelineItemSig(item) {
     return `p|${item.pending.localId}|${item.pending.status}|${item.pending.errorMsg || ''}`;
   }
   if (item.kind === 'running') {
-    return 'running';
+    return item.cancelling ? 'running|cancelling' : 'running|active';
   }
   const s = item.step;
   const tSig = (s.toolCalls || []).map((t) => `${t.name || ''}:${t.exitCode ?? ''}:${t.status || ''}`).join(',');
-  return `a|${s.stepIndex}|${(s.content || '').length}|${(s.thinkingZh || '').length}|${(s.thinking || '').length}|${tSig}|${s.model || ''}`;
+  const cStr = String(s.content || '');
+  const zhStr = String(s.thinkingZh || '');
+  return `a|${s.stepIndex}|${cStr.length}:${cStr.slice(-24)}|${zhStr.length}:${zhStr.slice(-16)}|${(s.thinking || '').length}|${s.thinkingTranslating ? 1 : 0}|${s.thinkingTranslateError || ''}|${item.isLastThinking ? 1 : 0}|${item.retryingTranslate ? 1 : 0}|${item.translateTimedOut ? 1 : 0}|${tSig}|${s.model || ''}`;
 }
 
 export function createChatView({ store, actions }) {
@@ -1016,7 +1100,10 @@ export function createChatView({ store, actions }) {
   // Persistent UI state
   const uiState = {
     openThinking: new Set(),
+    closedThinking: new Set(),
     showOriginalThinking: new Set(),
+    retryingThinkingKeys: new Set(),
+    thinkingFirstSeenAt: new Map(), // `${cid}:${idx}` -> timestamp
     openTools: new Set(),
     openExecGroups: new Set(),
     attachments: [],
@@ -1025,6 +1112,15 @@ export function createChatView({ store, actions }) {
     lastConvId: null,
     renderedNodes: new Map(), // key -> { node, sig }
     pendingByConv: new Map(), // cid -> Array<{ localId, prompt, attachments, status, errorMsg }>
+    optimisticRunningConvIds: new Set(),
+    optimisticRunTimers: new Map(),
+    stoppingConvIds: new Set(),
+    preserveScrollBottomDist: null,
+    lastHeaderSig: '',
+    lastSubbarSig: '',
+    lastWarroomSig: '',
+    lastTimelineSig: '',
+    renderVersion: 0,
     welcomeMounted: false,
     welcomeProjectId: '',
     welcomeMode: 'normal', // 'normal' | 'teamwork'
@@ -1032,9 +1128,121 @@ export function createChatView({ store, actions }) {
     welcomeSending: false,
   };
 
+  function refreshVoiceConfigQuietly() {
+    api
+      .getVoiceConfig()
+      .then((cfg) => {
+        if (cfg && typeof cfg === 'object') {
+          store.setState({
+            voiceConfig: {
+              configured: Boolean(cfg.configured),
+              enabled: cfg.enabled !== false,
+            },
+          });
+        }
+      })
+      .catch(() => {});
+  }
+  refreshVoiceConfigQuietly();
+
+  const SpeechCtor =
+    typeof window !== 'undefined' ? window.SpeechRecognition || window.webkitSpeechRecognition : null;
+  let recognition = null;
+  const hasNativeVoice =
+    typeof window !== 'undefined' &&
+    Boolean(window.AgyNative && typeof window.AgyNative.startVoiceInput === 'function');
+  const hasMicCapture = Boolean(
+    typeof navigator !== 'undefined' &&
+      navigator.mediaDevices &&
+      typeof navigator.mediaDevices.getUserMedia === 'function'
+  );
+  const voiceSupported = Boolean(hasNativeVoice || hasMicCapture || SpeechCtor);
+
+  function createPolishBar() {
+    const iconWrap = el('span', { className: 'row-gap', style: { gap: '4px' } }, createIcon('refine', 13));
+    const textEl = el('span', { text: '' });
+    const undoBtn = el('button', {
+      type: 'button',
+      className: 'voice-polish-btn',
+      text: '撤销还原',
+      style: { display: 'none' },
+    });
+    const closeBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'voice-polish-close',
+        'aria-label': '关闭提示',
+      },
+      createIcon('close', 11)
+    );
+    const barEl = el(
+      'div',
+      { className: 'voice-polish-bar', style: { display: 'none' } },
+      el('div', { className: 'voice-polish-left' }, iconWrap, textEl),
+      el('div', { className: 'voice-polish-actions' }, undoBtn, closeBtn)
+    );
+    return { barEl, textEl, undoBtn, closeBtn };
+  }
+
+  function createVoiceControl(targetKey) {
+    const micIconEl = createIcon('mic', 16);
+    const barEls = [0.5, 0.9, 0.6].map((h) =>
+      el('span', {
+        className: 'voice-wave-bar',
+        style: { transform: `scaleY(${h.toFixed(2)})` },
+      })
+    );
+    const waveBarsEl = el(
+      'span',
+      { className: 'voice-wave-bars', style: { display: 'none' }, 'aria-hidden': 'true' },
+      barEls
+    );
+
+    const voiceBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'voice-circle-btn',
+        title: '中文语音输入',
+        'aria-label': '语音输入',
+        onClick: () => toggleVoiceInput(targetKey),
+      },
+      micIconEl,
+      waveBarsEl
+    );
+
+    const cancelBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'voice-cancel-dot',
+        style: { display: 'none' },
+        title: '取消语音输入',
+        'aria-label': '取消语音输入',
+        onClick: (ev) => {
+          ev.stopPropagation();
+          cancelVoiceSession();
+        },
+      },
+      createIcon('close', 10)
+    );
+
+    const wrapEl = el(
+      'div',
+      { className: 'voice-control-wrap', style: voiceSupported ? {} : { display: 'none' } },
+      cancelBtn,
+      voiceBtn
+    );
+
+    return { wrapEl, voiceBtn, micIconEl, waveBarsEl, barEls, cancelBtn };
+  }
+
   // --- Embedded Desktop Welcome Instant Dispatch Composer ---
   const welcomeAttachRow = el('div', { className: 'composer-attachments', style: { display: 'none' } });
   const welcomeFileInput = el('input', { type: 'file', className: 'hidden-file-input', multiple: true });
+  const welcomePolishBar = createPolishBar();
+  const welcomeVoiceControl = createVoiceControl('welcome');
   const welcomeInput = el('textarea', {
     className: 'composer-input',
     rows: '2',
@@ -1155,6 +1363,7 @@ export function createChatView({ store, actions }) {
     if (uiState.welcomeSending) return;
     const text = welcomeInput.value.trim();
     if (!text && uiState.welcomeAttachments.length === 0) return;
+    cancelActivePolish('welcome');
     const st = store.getState();
     const projectId = uiState.welcomeProjectId || st.filterProjectId || st.projects?.[0]?.id || '';
     const attachments = [...uiState.welcomeAttachments];
@@ -1189,6 +1398,7 @@ export function createChatView({ store, actions }) {
   }
 
   welcomeInput.addEventListener('input', () => {
+    cancelActivePolish('welcome');
     autoResizeTextarea(welcomeInput, 44);
     saveDraft('__new__', welcomeInput.value);
     syncWelcomeSendState();
@@ -1213,6 +1423,7 @@ export function createChatView({ store, actions }) {
       { className: 'composer-card' },
       welcomeFileInput,
       welcomeAttachRow,
+      welcomePolishBar.barEl,
       welcomeInput,
       el(
         'div',
@@ -1234,7 +1445,7 @@ export function createChatView({ store, actions }) {
           welcomeProjectBtn,
           welcomeModeBtn
         ),
-        el('div', { className: 'composer-right' }, welcomeModelBtn, welcomeSendBtn)
+        el('div', { className: 'composer-right' }, welcomeModelBtn, welcomeVoiceControl.wrapEl, welcomeSendBtn)
       )
     ),
     el(
@@ -1285,6 +1496,8 @@ export function createChatView({ store, actions }) {
   // --- Active Chat Composer ---
   const attachRow = el('div', { className: 'composer-attachments', style: { display: 'none' } });
   const fileInput = el('input', { type: 'file', className: 'hidden-file-input', multiple: true });
+  const chatPolishBar = createPolishBar();
+  const chatVoiceControl = createVoiceControl('chat');
   const composerInput = el('textarea', {
     className: 'composer-input',
     rows: '1',
@@ -1315,25 +1528,20 @@ export function createChatView({ store, actions }) {
     createIcon('plus', 16)
   );
 
-  const SpeechCtor =
-    typeof window !== 'undefined' ? window.SpeechRecognition || window.webkitSpeechRecognition : null;
-  let recognition = null;
-
-  const hasNativeVoice =
-    typeof window !== 'undefined' &&
-    Boolean(window.AgyNative && typeof window.AgyNative.startVoiceInput === 'function');
-
-  const micBtn = el(
+  const stopBtn = el(
     'button',
     {
       type: 'button',
-      className: 'icon-btn is-compact',
-      title: '中文语音输入',
-      'aria-label': '语音输入',
-      style: hasNativeVoice || SpeechCtor ? {} : { display: 'none' },
-      onClick: () => toggleVoiceInput(),
+      className: 'send-circle-btn is-stop',
+      'aria-label': '停止生成',
+      title: '停止当前生成',
+      style: { display: 'none' },
+      onClick: () => {
+        const cid = store.getState().activeConversationId;
+        if (cid) stopCurrentConversation(cid);
+      },
     },
-    createIcon('mic', 16)
+    createIcon('stop', 15)
   );
 
   const sendBtn = el(
@@ -1347,13 +1555,42 @@ export function createChatView({ store, actions }) {
     createIcon('send', 16)
   );
 
+  function getActiveRunningFlags(state = store.getState()) {
+    const cid = state.activeConversationId;
+    if (!cid) return { isActiveRunning: false, isCancelling: false };
+    const conv =
+      state.activeConversation?.conversation ||
+      (state.conversations || []).find((c) => c.id === cid) ||
+      null;
+    const isCancelling = isCancellingState(conv?.runState) || uiState.stoppingConvIds.has(cid);
+    const isActiveRunning =
+      isRunningState(conv?.runState) ||
+      isCancellingState(conv?.runState) ||
+      uiState.optimisticRunningConvIds.has(cid);
+    return { isActiveRunning, isCancelling };
+  }
+
   function syncSendReadyState() {
-    const ready = Boolean(composerInput.value.trim() || uiState.attachments.length > 0);
-    sendBtn.className = ready ? 'send-circle-btn is-ready' : 'send-circle-btn';
+    const hasInput = Boolean(composerInput.value.trim() || uiState.attachments.length > 0);
+    const { isActiveRunning, isCancelling } = getActiveRunningFlags();
+
+    sendBtn.className = hasInput ? 'send-circle-btn is-ready' : 'send-circle-btn';
     sendBtn.disabled = uiState.sending;
+
+    if (isActiveRunning) {
+      sendBtn.style.display = hasInput ? 'inline-flex' : 'none';
+      stopBtn.style.display = 'inline-flex';
+      stopBtn.disabled = isCancelling;
+      stopBtn.className = isCancelling ? 'send-circle-btn is-stop is-stopping' : 'send-circle-btn is-stop';
+      stopBtn.title = isCancelling ? '正在停止生成…' : '停止当前生成';
+    } else {
+      sendBtn.style.display = 'inline-flex';
+      stopBtn.style.display = 'none';
+    }
   }
 
   composerInput.addEventListener('input', () => {
+    cancelActivePolish('chat');
     autoResizeTextarea(composerInput, 26);
     const cid = store.getState().activeConversationId;
     if (cid) saveDraft(cid, composerInput.value);
@@ -1419,46 +1656,68 @@ export function createChatView({ store, actions }) {
     syncSendReadyState();
   }
 
-  function appendVoiceTranscript(transcript) {
-    const clean = String(transcript || '').trim();
-    if (!clean) return;
-    const st = store.getState();
-    const cid = st.activeConversationId;
-    if (cid) {
-      composerInput.value = composerInput.value ? `${composerInput.value} ${clean}` : clean;
-      autoResizeTextarea(composerInput, 26);
-      saveDraft(cid, composerInput.value);
-      syncSendReadyState();
-      composerInput.focus();
-    } else {
-      welcomeInput.value = welcomeInput.value ? `${welcomeInput.value} ${clean}` : clean;
-      autoResizeTextarea(welcomeInput, 44);
-      saveDraft('__new__', welcomeInput.value);
-      syncWelcomeSendState();
-      welcomeInput.focus();
-    }
-    triggerHaptic();
-  }
-
-  // --- Studio-Crafted Voice Recording Sheet (Warm Ceramic / Leica Charcoal) ---
-  const VOICE_BAR_WEIGHTS = [0.32, 0.54, 0.78, 0.94, 1.0, 0.94, 0.78, 0.54, 0.32];
+  // --- Compact Circular Voice Input (Figure 3 Red 3-Bar Wave + Whisper STT) ---
+  const VOICE_BAR_WEIGHTS = [0.68, 1.0, 0.74];
+  let voiceSessionSeq = 0;
   const voiceUi = {
     open: false,
-    mode: 'none', // 'native' | 'web' | 'none'
+    sessionId: 0,
+    mode: 'none', // 'native' | 'web-pcm' | 'web' | 'none'
     status: 'idle', // 'listening' | 'recognizing'
+    targetKey: 'chat', // 'chat' | 'welcome'
+    convId: null,
+    baseValue: '',
+    joinPrefix: '',
+    suffix: '',
+    lastWrittenValue: '',
+    lastSegmentText: '',
     partialText: '',
     startedAt: 0,
-    timerId: null,
     simWaveId: null,
     finalizeTimerId: null,
-    backdropEl: null,
-    statusDotEl: null,
-    statusLabelEl: null,
-    timerLabelEl: null,
-    transcriptEl: null,
-    doneBtnEl: null,
-    barEls: [],
   };
+
+  let browserRec = null; // { stream, audioCtx, analyser, source, processor, chunks, sampleRate, rafId }
+  let activePolish = null; // { targetKey, convId, expectedValue, segStart, segEnd, rawText, polishedText, cancelled, inFlight }
+
+  function getTargetRefs(targetKey) {
+    if (targetKey === 'welcome') {
+      return {
+        input: welcomeInput,
+        minH: 44,
+        draftId: '__new__',
+        syncSend: syncWelcomeSendState,
+        ctrl: welcomeVoiceControl,
+        polish: welcomePolishBar,
+      };
+    }
+    return {
+      input: composerInput,
+      minH: 26,
+      draftId: store.getState().activeConversationId,
+      syncSend: syncSendReadyState,
+      ctrl: chatVoiceControl,
+      polish: chatPolishBar,
+    };
+  }
+
+  function hidePolishBar(targetKey) {
+    const refs = getTargetRefs(targetKey);
+    refs.polish.barEl.style.display = 'none';
+    refs.polish.undoBtn.style.display = 'none';
+    refs.polish.undoBtn.onclick = null;
+  }
+
+  function cancelActivePolish(targetKey) {
+    if (!activePolish) return;
+    if (targetKey && activePolish.targetKey !== targetKey) return;
+    activePolish.cancelled = true;
+    hidePolishBar(activePolish.targetKey);
+    activePolish = null;
+  }
+
+  welcomePolishBar.closeBtn.addEventListener('click', () => cancelActivePolish('welcome'));
+  chatPolishBar.closeBtn.addEventListener('click', () => cancelActivePolish('chat'));
 
   function formatVoiceElapsed(ms) {
     const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -1468,54 +1727,155 @@ export function createChatView({ store, actions }) {
   }
 
   function applyVoiceWaveLevel(level) {
-    if (!voiceUi.open || voiceUi.barEls.length === 0) return;
-    const clamped = Math.max(0.08, Math.min(1, Number(level) || 0.08));
-    voiceUi.barEls.forEach((bar, idx) => {
-      const weight = VOICE_BAR_WEIGHTS[idx] || 0.5;
-      const jitter = 0.86 + Math.random() * 0.28;
-      const scale = Math.max(0.16, Math.min(1, clamped * weight * jitter));
+    if (!voiceUi.open) return;
+    const ctrl = getTargetRefs(voiceUi.targetKey).ctrl;
+    const clamped = Math.max(0.14, Math.min(1, Number(level) || 0.14));
+    ctrl.barEls.forEach((bar, idx) => {
+      const weight = VOICE_BAR_WEIGHTS[idx] || 0.72;
+      const jitter = 0.88 + Math.random() * 0.24;
+      const scale = Math.max(0.24, Math.min(1, clamped * weight * jitter));
       bar.style.transform = `scaleY(${scale.toFixed(3)})`;
     });
   }
 
-  function setVoiceSheetState(nextState) {
+  function initVoiceInsertionAnchor(targetKey) {
+    const refs = getTargetRefs(targetKey);
+    const val = refs.input.value || '';
+    const start = typeof refs.input.selectionStart === 'number' ? refs.input.selectionStart : val.length;
+    const end = typeof refs.input.selectionEnd === 'number' ? refs.input.selectionEnd : val.length;
+    const prefix = val.slice(0, start);
+    const suffix = val.slice(end);
+    const joinPrefix = prefix && /[a-zA-Z0-9]$/.test(prefix) ? `${prefix} ` : prefix;
+    voiceUi.targetKey = targetKey;
+    voiceUi.convId = targetKey === 'chat' ? store.getState().activeConversationId : null;
+    voiceUi.baseValue = val;
+    voiceUi.joinPrefix = joinPrefix;
+    voiceUi.suffix = suffix;
+    voiceUi.lastWrittenValue = val;
+    voiceUi.lastSegmentText = '';
+    voiceUi.partialText = '';
+  }
+
+  function writeVoiceSegment(segmentText) {
+    const refs = getTargetRefs(voiceUi.targetKey);
+    const clean = String(segmentText || '');
+    const nextVal = `${voiceUi.joinPrefix}${clean}${voiceUi.suffix}`;
+    refs.input.value = nextVal;
+    voiceUi.lastWrittenValue = nextVal;
+    voiceUi.lastSegmentText = clean;
+    const caret = voiceUi.joinPrefix.length + clean.length;
+    try {
+      refs.input.setSelectionRange(caret, caret);
+    } catch {
+      // ignore if unfocused
+    }
+    autoResizeTextarea(refs.input, refs.minH);
+    const did = voiceUi.targetKey === 'welcome' ? '__new__' : voiceUi.convId;
+    if (did) saveDraft(did, nextVal);
+    refs.syncSend();
+  }
+
+  function rollbackVoiceSegment() {
+    const refs = getTargetRefs(voiceUi.targetKey);
+    if (!voiceUi.lastSegmentText && refs.input.value === voiceUi.baseValue) return;
+    if (refs.input.value === voiceUi.lastWrittenValue) {
+      refs.input.value = voiceUi.baseValue;
+    } else if (voiceUi.lastSegmentText) {
+      const start = voiceUi.joinPrefix.length;
+      const segLen = voiceUi.lastSegmentText.length;
+      if (refs.input.value.slice(start, start + segLen) === voiceUi.lastSegmentText) {
+        refs.input.value = refs.input.value.slice(0, start) + refs.input.value.slice(start + segLen);
+      }
+    }
+    autoResizeTextarea(refs.input, refs.minH);
+    const did = voiceUi.targetKey === 'welcome' ? '__new__' : voiceUi.convId;
+    if (did) saveDraft(did, refs.input.value);
+    refs.syncSend();
+  }
+
+  function setVoiceInlineState(nextState) {
     voiceUi.status = nextState;
     if (!voiceUi.open) return;
+    const ctrl = getTargetRefs(voiceUi.targetKey).ctrl;
     if (nextState === 'recognizing') {
-      if (voiceUi.statusLabelEl) voiceUi.statusLabelEl.textContent = '正在整理文字…';
-      if (voiceUi.statusDotEl) voiceUi.statusDotEl.className = 'voice-rec-dot is-busy';
-      if (voiceUi.doneBtnEl) voiceUi.doneBtnEl.disabled = true;
-      applyVoiceWaveLevel(0.16);
+      ctrl.voiceBtn.className = 'voice-circle-btn is-processing';
+      ctrl.voiceBtn.disabled = true;
+      ctrl.voiceBtn.title = '正在识别语音…';
+      ctrl.cancelBtn.style.display = 'none';
+      applyVoiceWaveLevel(0.24);
     } else {
-      if (voiceUi.statusLabelEl) voiceUi.statusLabelEl.textContent = '正在聆听';
-      if (voiceUi.statusDotEl) voiceUi.statusDotEl.className = 'voice-rec-dot';
-      if (voiceUi.doneBtnEl) voiceUi.doneBtnEl.disabled = false;
+      ctrl.voiceBtn.className = 'voice-circle-btn is-recording';
+      ctrl.voiceBtn.disabled = false;
+      ctrl.voiceBtn.title = '点击完成语音输入';
+      ctrl.cancelBtn.style.display = 'inline-flex';
     }
   }
 
   function setVoicePartialText(text) {
     const clean = String(text || '').trim();
     voiceUi.partialText = clean;
-    if (!voiceUi.open || !voiceUi.transcriptEl) return;
     if (clean) {
-      voiceUi.transcriptEl.textContent = clean;
-      voiceUi.transcriptEl.className = 'voice-transcript-box has-text';
-    } else {
-      voiceUi.transcriptEl.textContent = '请直接说出你的指令…';
-      voiceUi.transcriptEl.className = 'voice-transcript-box';
+      writeVoiceSegment(clean);
     }
   }
 
-  function closeVoiceSheet() {
+  function teardownBrowserRecorder() {
+    const rec = browserRec;
+    browserRec = null;
+    if (!rec) return null;
+    if (rec.rafId) {
+      try {
+        cancelAnimationFrame(rec.rafId);
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      rec.processor?.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      rec.analyser?.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      rec.source?.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      rec.stream?.getTracks?.().forEach((t) => t.stop());
+    } catch {
+      // ignore
+    }
+    try {
+      rec.audioCtx?.close?.().catch?.(() => {});
+    } catch {
+      // ignore
+    }
+    return rec;
+  }
+
+  function closeInlineVoiceUi() {
     voiceUi.open = false;
     voiceUi.mode = 'none';
     voiceUi.status = 'idle';
-    voiceUi.partialText = '';
     uiState.listening = false;
-    micBtn.className = 'icon-btn is-compact';
-    if (voiceUi.timerId) {
-      clearInterval(voiceUi.timerId);
-      voiceUi.timerId = null;
+    teardownBrowserRecorder();
+    for (const key of ['chat', 'welcome']) {
+      const ctrl = getTargetRefs(key).ctrl;
+      ctrl.voiceBtn.className = 'voice-circle-btn';
+      ctrl.voiceBtn.disabled = false;
+      ctrl.voiceBtn.title = '中文语音输入';
+      ctrl.micIconEl.style.display = 'inline-flex';
+      ctrl.waveBarsEl.style.display = 'none';
+      ctrl.cancelBtn.style.display = 'none';
+      ctrl.barEls.forEach((b, i) => {
+        const base = [0.5, 0.9, 0.6][i] || 0.6;
+        b.style.transform = `scaleY(${base.toFixed(2)})`;
+      });
     }
     if (voiceUi.simWaveId) {
       clearInterval(voiceUi.simWaveId);
@@ -1525,16 +1885,125 @@ export function createChatView({ store, actions }) {
       clearTimeout(voiceUi.finalizeTimerId);
       voiceUi.finalizeTimerId = null;
     }
-    if (voiceUi.backdropEl && voiceUi.backdropEl.parentNode) {
-      voiceUi.backdropEl.parentNode.removeChild(voiceUi.backdropEl);
+  }
+
+  async function maybePolishCommittedVoice(targetKey, segStart, rawText) {
+    const clean = String(rawText || '').trim();
+    if (clean.length < 4) return;
+    const vc = store.getState().voiceConfig;
+    if (vc && (vc.configured === false || vc.enabled === false)) {
+      return;
     }
-    voiceUi.backdropEl = null;
-    voiceUi.barEls = [];
+    const refs = getTargetRefs(targetKey);
+    const convId = targetKey === 'chat' ? store.getState().activeConversationId : null;
+    cancelActivePolish(targetKey);
+
+    const session = {
+      targetKey,
+      convId,
+      expectedValue: refs.input.value,
+      segStart,
+      segEnd: segStart + clean.length,
+      rawText: clean,
+      polishedText: '',
+      cancelled: false,
+      inFlight: true,
+    };
+    activePolish = session;
+
+    refs.polish.textEl.textContent = 'AI 正在润色语音内容…';
+    refs.polish.undoBtn.style.display = 'none';
+    refs.polish.barEl.style.display = 'flex';
+
+    try {
+      const res = await api.polishVoice({ text: clean });
+      session.inFlight = false;
+      if (session.cancelled || activePolish !== session) return;
+      if (refs.input.value !== session.expectedValue) {
+        cancelActivePolish(targetKey);
+        return;
+      }
+      if (targetKey === 'chat' && store.getState().activeConversationId !== session.convId) {
+        cancelActivePolish(targetKey);
+        return;
+      }
+      if (!res || res.configured === false) {
+        const curVc = store.getState().voiceConfig || {};
+        store.setState({ voiceConfig: { ...curVc, configured: false } });
+        hidePolishBar(targetKey);
+        activePolish = null;
+        return;
+      }
+      const polishedText = String(res.text || '').trim();
+      if (res.polished && polishedText && polishedText !== session.rawText) {
+        const before = refs.input.value.slice(0, session.segStart);
+        const after = refs.input.value.slice(session.segEnd);
+        const nextValue = `${before}${polishedText}${after}`;
+        refs.input.value = nextValue;
+        autoResizeTextarea(refs.input, refs.minH);
+        const did = targetKey === 'welcome' ? '__new__' : session.convId;
+        if (did) saveDraft(did, nextValue);
+        refs.syncSend();
+
+        session.polishedText = polishedText;
+        session.expectedValue = nextValue;
+        session.segEnd = session.segStart + polishedText.length;
+
+        refs.polish.textEl.textContent = 'AI 已润色整理';
+        refs.polish.undoBtn.style.display = 'inline-flex';
+        refs.polish.undoBtn.onclick = () => {
+          if (refs.input.value === session.expectedValue) {
+            const b = refs.input.value.slice(0, session.segStart);
+            const a = refs.input.value.slice(session.segEnd);
+            refs.input.value = `${b}${session.rawText}${a}`;
+          } else if (session.polishedText && refs.input.value.includes(session.polishedText)) {
+            refs.input.value = refs.input.value.replace(session.polishedText, session.rawText);
+          }
+          autoResizeTextarea(refs.input, refs.minH);
+          if (did) saveDraft(did, refs.input.value);
+          refs.syncSend();
+          hidePolishBar(targetKey);
+          activePolish = null;
+        };
+      } else {
+        hidePolishBar(targetKey);
+        activePolish = null;
+      }
+    } catch {
+      session.inFlight = false;
+      if (activePolish === session) {
+        hidePolishBar(targetKey);
+        activePolish = null;
+      }
+    }
+  }
+
+  function commitVoiceFinalText(rawText) {
+    const clean = String(rawText || '').trim() || voiceUi.partialText;
+    const targetKey = voiceUi.targetKey;
+    const segStart = voiceUi.joinPrefix.length;
+    if (clean) {
+      writeVoiceSegment(clean);
+      const refs = getTargetRefs(targetKey);
+      closeInlineVoiceUi();
+      triggerHaptic();
+      refs.input.focus();
+      maybePolishCommittedVoice(targetKey, segStart, clean);
+    } else {
+      rollbackVoiceSegment();
+      closeInlineVoiceUi();
+    }
+    voiceUi.partialText = '';
+    voiceUi.lastSegmentText = '';
   }
 
   function cancelVoiceSession() {
     const mode = voiceUi.mode;
-    closeVoiceSheet();
+    voiceUi.sessionId = ++voiceSessionSeq;
+    rollbackVoiceSegment();
+    voiceUi.partialText = '';
+    voiceUi.lastSegmentText = '';
+    closeInlineVoiceUi();
     if (mode === 'native') {
       try {
         window.AgyNative?.cancelVoiceInput?.();
@@ -1550,120 +2019,87 @@ export function createChatView({ store, actions }) {
     }
   }
 
+  async function transcribeAndCommitAudio(audioBase64, mimeType, durationMs, sid) {
+    if (!audioBase64) {
+      rollbackVoiceSegment();
+      closeInlineVoiceUi();
+      showToast('未采集到有效语音，请靠近麦克风重试', { duration: 2400 });
+      return;
+    }
+    try {
+      const res = await api.transcribeVoice({
+        audioBase64,
+        mimeType: mimeType || 'audio/wav',
+        language: 'zh',
+        durationMs: Number(durationMs) || 0,
+      });
+      if (!voiceUi.open || voiceUi.sessionId !== sid) return;
+      const text = String(res?.text || '').trim();
+      if (!text) {
+        rollbackVoiceSegment();
+        closeInlineVoiceUi();
+        showToast('没有听清刚才的内容，请再试一次', { duration: 2200 });
+        return;
+      }
+      commitVoiceFinalText(text);
+    } catch (err) {
+      if (!voiceUi.open || voiceUi.sessionId !== sid) return;
+      rollbackVoiceSegment();
+      closeInlineVoiceUi();
+      showToast(err?.message || '语音识别失败，请检查电脑 Bridge 连接', { type: 'error', duration: 3000 });
+    }
+  }
+
   function finishVoiceSession() {
     if (!voiceUi.open || voiceUi.status === 'recognizing') return;
-    setVoiceSheetState('recognizing');
+    setVoiceInlineState('recognizing');
     const mode = voiceUi.mode;
+    const sid = voiceUi.sessionId;
+    const durationMs = Math.max(0, Date.now() - voiceUi.startedAt);
     if (mode === 'native') {
       try {
         window.AgyNative?.stopVoiceInput?.();
       } catch {
         // ignore
       }
-      // Safety net: if a device speech service stalls after stopListening, commit partial text cleanly
       voiceUi.finalizeTimerId = setTimeout(() => {
-        if (!voiceUi.open) return;
-        const fallback = voiceUi.partialText;
-        closeVoiceSheet();
-        if (fallback) appendVoiceTranscript(fallback);
-      }, 4500);
+        if (!voiceUi.open || voiceUi.sessionId !== sid) return;
+        closeInlineVoiceUi();
+        showToast('语音处理超时，请重试', { type: 'error', duration: 2400 });
+      }, 15_000);
+    } else if (mode === 'web-pcm') {
+      const rec = teardownBrowserRecorder();
+      const wavB64 = rec ? encodeFloatChunksToWavBase64(rec.chunks, rec.sampleRate, 16000) : '';
+      transcribeAndCommitAudio(wavB64, 'audio/wav', durationMs, sid);
     } else if (mode === 'web' && recognition) {
       try {
         recognition.stop();
       } catch {
-        const fallback = voiceUi.partialText;
-        closeVoiceSheet();
-        if (fallback) appendVoiceTranscript(fallback);
+        commitVoiceFinalText(voiceUi.partialText);
       }
     }
   }
 
-  function openVoiceSheet(mode) {
-    closeVoiceSheet();
+  function openInlineVoice(mode, targetKey = voiceUi.targetKey) {
+    closeInlineVoiceUi();
+    initVoiceInsertionAnchor(targetKey);
+    cancelActivePolish(targetKey);
     voiceUi.open = true;
+    voiceUi.sessionId = ++voiceSessionSeq;
     voiceUi.mode = mode;
     voiceUi.status = 'listening';
-    voiceUi.partialText = '';
     voiceUi.startedAt = Date.now();
     uiState.listening = true;
-    micBtn.className = 'icon-btn is-compact is-active';
 
-    const statusDotEl = el('span', { className: 'voice-rec-dot' });
-    const statusLabelEl = el('span', { className: 'voice-status-label', text: '正在聆听' });
-    const timerLabelEl = el('span', { className: 'voice-timer', text: '00:00' });
-    const transcriptEl = el('div', { className: 'voice-transcript-box', text: '请直接说出你的指令…' });
+    const ctrl = getTargetRefs(targetKey).ctrl;
+    ctrl.micIconEl.style.display = 'none';
+    ctrl.waveBarsEl.style.display = 'inline-flex';
+    ctrl.voiceBtn.className = 'voice-circle-btn is-recording';
+    ctrl.voiceBtn.disabled = false;
+    ctrl.voiceBtn.title = '点击完成语音输入';
+    ctrl.cancelBtn.style.display = 'inline-flex';
 
-    const barEls = VOICE_BAR_WEIGHTS.map((w, idx) =>
-      el('span', {
-        className: idx === 4 ? 'voice-bar is-center' : 'voice-bar',
-        style: { transform: `scaleY(${(0.2 + w * 0.14).toFixed(2)})` },
-      })
-    );
-    const waveEl = el('div', { className: 'voice-wave', 'aria-hidden': 'true' }, barEls);
-
-    const cancelBtn = el('button', {
-      type: 'button',
-      className: 'btn btn-ghost voice-cancel-btn',
-      text: '取消',
-      onClick: () => cancelVoiceSession(),
-    });
-    const doneBtn = el(
-      'button',
-      {
-        type: 'button',
-        className: 'voice-done-btn',
-        onClick: () => finishVoiceSession(),
-      },
-      createIcon('check', 15),
-      el('span', { text: '说完了' })
-    );
-
-    const sheet = el(
-      'div',
-      {
-        className: 'voice-sheet',
-        role: 'dialog',
-        'aria-modal': 'true',
-        'aria-label': '语音输入',
-        onClick: (ev) => ev.stopPropagation(),
-      },
-      el(
-        'div',
-        { className: 'voice-sheet-head' },
-        el('div', { className: 'voice-status-group' }, statusDotEl, statusLabelEl),
-        timerLabelEl
-      ),
-      transcriptEl,
-      waveEl,
-      el('div', { className: 'voice-sheet-actions' }, cancelBtn, doneBtn)
-    );
-
-    const backdrop = el(
-      'div',
-      {
-        className: 'voice-sheet-backdrop',
-        onClick: () => cancelVoiceSession(),
-      },
-      sheet
-    );
-
-    voiceUi.backdropEl = backdrop;
-    voiceUi.statusDotEl = statusDotEl;
-    voiceUi.statusLabelEl = statusLabelEl;
-    voiceUi.timerLabelEl = timerLabelEl;
-    voiceUi.transcriptEl = transcriptEl;
-    voiceUi.doneBtnEl = doneBtn;
-    voiceUi.barEls = barEls;
-
-    document.body.appendChild(backdrop);
-
-    voiceUi.timerId = setInterval(() => {
-      if (voiceUi.timerLabelEl) {
-        voiceUi.timerLabelEl.textContent = formatVoiceElapsed(Date.now() - voiceUi.startedAt);
-      }
-    }, 500);
-
-    // Gentle breathing wave for Web Speech API (which doesn't provide raw mic RMS)
+    // Gentle fallback breathing wave only for legacy SpeechRecognition without raw audio RMS
     if (mode === 'web') {
       voiceUi.simWaveId = setInterval(() => {
         if (voiceUi.open && voiceUi.status === 'listening') {
@@ -1682,10 +2118,13 @@ export function createChatView({ store, actions }) {
     window.__agyVoiceState = (stateName) => {
       const s = String(stateName || '');
       if (s === 'idle') {
-        closeVoiceSheet();
+        closeInlineVoiceUi();
       } else if (s === 'listening' || s === 'recognizing') {
-        if (!voiceUi.open && s === 'listening') openVoiceSheet('native');
-        setVoiceSheetState(s);
+        if (!voiceUi.open && s === 'listening') {
+          const fallbackTarget = store.getState().activeConversationId ? 'chat' : 'welcome';
+          openInlineVoice('native', voiceUi.targetKey || fallbackTarget);
+        }
+        setVoiceInlineState(s);
       }
     };
     window.__agyVoiceRms = (level) => {
@@ -1693,52 +2132,100 @@ export function createChatView({ store, actions }) {
         applyVoiceWaveLevel(level);
       }
     };
+    window.__agyVoiceAudioReady = async (mimeType = 'audio/wav', durationMs = 0) => {
+      if (voiceUi.finalizeTimerId) {
+        clearTimeout(voiceUi.finalizeTimerId);
+        voiceUi.finalizeTimerId = null;
+      }
+      if (!voiceUi.open) return;
+      const sid = voiceUi.sessionId;
+      setVoiceInlineState('recognizing');
+      let audioB64 = '';
+      try {
+        audioB64 = String(window.AgyNative?.consumeLastVoiceAudioBase64?.() || '');
+      } catch {
+        audioB64 = '';
+      }
+      await transcribeAndCommitAudio(audioB64, mimeType, durationMs, sid);
+    };
     window.__agyVoicePartial = (text) => {
-      if (voiceUi.open) {
+      if (voiceUi.open || uiState.listening) {
         setVoicePartialText(text);
       }
     };
     window.__agyVoiceResult = (transcript) => {
-      const clean = String(transcript || '').trim() || voiceUi.partialText;
-      closeVoiceSheet();
-      if (clean) appendVoiceTranscript(clean);
+      commitVoiceFinalText(transcript);
     };
     window.__agyVoiceError = (msg) => {
-      closeVoiceSheet();
+      rollbackVoiceSegment();
+      voiceUi.partialText = '';
+      voiceUi.lastSegmentText = '';
+      closeInlineVoiceUi();
       if (msg) showToast(String(msg), { type: 'error', duration: 2800 });
     };
   }
 
-  function toggleVoiceInput() {
-    if (voiceUi.open) {
-      finishVoiceSession();
-      return;
+  async function startBrowserPcmVoice(targetKey) {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) {
+      stream.getTracks().forEach((t) => t.stop());
+      throw new Error('AudioContext unsupported');
     }
+    const audioCtx = new AudioCtx();
+    if (audioCtx.state === 'suspended') {
+      await audioCtx.resume().catch(() => {});
+    }
+    const source = audioCtx.createMediaStreamSource(stream);
+    const analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 256;
+    analyser.smoothingTimeConstant = 0.45;
+    const processor = audioCtx.createScriptProcessor(2048, 1, 1);
+    const silentGain = audioCtx.createGain();
+    silentGain.gain.value = 0;
 
-    // 1. Prefer Native Android Headless SpeechRecognizer + AGY Studio Voice Sheet
-    if (typeof window !== 'undefined' && window.AgyNative && typeof window.AgyNative.startVoiceInput === 'function') {
-      const supportsInline =
-        typeof window.AgyNative.hasInlineVoice === 'function' && Boolean(window.AgyNative.hasInlineVoice());
-      if (supportsInline) {
-        openVoiceSheet('native');
-      } else {
-        uiState.listening = true;
-        micBtn.className = 'icon-btn is-compact is-active';
-      }
-      try {
-        window.AgyNative.startVoiceInput();
-      } catch {
-        closeVoiceSheet();
-        showToast('无法调起手机系统语音输入，可直接使用键盘语音听写', { type: 'error', duration: 3000 });
-      }
-      return;
-    }
+    const chunks = [];
+    processor.onaudioprocess = (ev) => {
+      if (!browserRec || !voiceUi.open || voiceUi.status !== 'listening') return;
+      const ch = ev.inputBuffer.getChannelData(0);
+      if (ch && ch.length) chunks.push(new Float32Array(ch));
+    };
 
-    // 2. Web browser Web Speech API fallback with the same custom Voice Sheet
-    if (!SpeechCtor) {
-      showToast('当前环境不支持网页语音识别，请使用 AGY Android 客户端或系统键盘听写', { type: 'error', duration: 3200 });
-      return;
-    }
+    source.connect(analyser);
+    source.connect(processor);
+    processor.connect(silentGain);
+    silentGain.connect(audioCtx.destination);
+
+    openInlineVoice('web-pcm', targetKey);
+    const timeData = new Uint8Array(analyser.fftSize);
+    browserRec = {
+      stream,
+      audioCtx,
+      analyser,
+      source,
+      processor,
+      chunks,
+      sampleRate: audioCtx.sampleRate || 48000,
+      rafId: null,
+    };
+
+    const tickWave = () => {
+      if (!browserRec || !voiceUi.open || voiceUi.status !== 'listening') return;
+      analyser.getByteTimeDomainData(timeData);
+      let sumSq = 0;
+      for (let i = 0; i < timeData.length; i += 1) {
+        const centered = (timeData[i] - 128) / 128;
+        sumSq += centered * centered;
+      }
+      const rms = Math.sqrt(sumSq / timeData.length);
+      const level = Math.min(1, Math.max(0.14, Math.pow(rms * 4.4, 0.72)));
+      applyVoiceWaveLevel(level);
+      browserRec.rafId = requestAnimationFrame(tickWave);
+    };
+    browserRec.rafId = requestAnimationFrame(tickWave);
+  }
+
+  function startLegacyWebSpeechVoice(targetKey) {
     try {
       recognition = new SpeechCtor();
       recognition.lang = 'zh-CN';
@@ -1746,7 +2233,7 @@ export function createChatView({ store, actions }) {
       recognition.maxAlternatives = 1;
       let latestFinal = '';
       recognition.onstart = () => {
-        openVoiceSheet('web');
+        openInlineVoice('web', targetKey);
       };
       recognition.onresult = (ev) => {
         let interim = '';
@@ -1763,11 +2250,14 @@ export function createChatView({ store, actions }) {
       };
       recognition.onerror = (ev) => {
         const code = String(ev?.error || '');
-        closeVoiceSheet();
+        rollbackVoiceSegment();
+        voiceUi.partialText = '';
+        voiceUi.lastSegmentText = '';
+        closeInlineVoiceUi();
         const msgMap = {
           'not-allowed': '请允许麦克风权限后再使用语音输入',
           'service-not-allowed': '系统禁止了浏览器语音服务，请使用手机键盘语音听写',
-          network: '当前网络无法连接浏览器内置语音服务，建议使用 AGY v1.2 客户端或系统键盘听写',
+          network: '当前网络无法连接浏览器内置语音服务，建议使用 AGY Android 客户端或本地语音识别',
           'no-speech': '没有听到声音，请靠近麦克风重试',
           'audio-capture': '未检测到可用麦克风设备',
         };
@@ -1781,15 +2271,109 @@ export function createChatView({ store, actions }) {
       recognition.onend = () => {
         const textToCommit = latestFinal || voiceUi.partialText;
         const wasOpen = voiceUi.open;
-        closeVoiceSheet();
-        if (wasOpen && textToCommit) {
-          appendVoiceTranscript(textToCommit);
+        if (wasOpen) {
+          commitVoiceFinalText(textToCommit);
+        } else {
+          closeInlineVoiceUi();
         }
       };
       recognition.start();
     } catch {
-      closeVoiceSheet();
+      closeInlineVoiceUi();
       showToast('无法启动麦克风语音输入，请使用系统键盘语音听写', { type: 'error', duration: 2800 });
+    }
+  }
+
+  function toggleVoiceInput(targetKey = 'chat') {
+    if (voiceUi.open) {
+      finishVoiceSession();
+      return;
+    }
+
+    // 1. Prefer Native Android AudioRecord + 25fps Real RMS + Bridge Whisper STT
+    if (typeof window !== 'undefined' && window.AgyNative && typeof window.AgyNative.startVoiceInput === 'function') {
+      openInlineVoice('native', targetKey);
+      try {
+        window.AgyNative.startVoiceInput();
+      } catch {
+        closeInlineVoiceUi();
+        showToast('无法调起手机麦克风录音，请检查录音权限', { type: 'error', duration: 3000 });
+      }
+      return;
+    }
+
+    // 2. Desktop/Mobile Web: Prefer getUserMedia + AnalyserNode live RMS + 16kHz WAV -> /api/voice/transcribe
+    if (hasMicCapture) {
+      startBrowserPcmVoice(targetKey).catch((err) => {
+        closeInlineVoiceUi();
+        const name = String(err?.name || '');
+        if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+          showToast('请允许浏览器使用麦克风权限', { type: 'error', duration: 3000 });
+        } else if (SpeechCtor) {
+          startLegacyWebSpeechVoice(targetKey);
+        } else {
+          showToast('未检测到可用麦克风，请检查系统音频输入设置', { type: 'error', duration: 3000 });
+        }
+      });
+      return;
+    }
+
+    // 3. Legacy Web Speech API fallback
+    if (SpeechCtor) {
+      startLegacyWebSpeechVoice(targetKey);
+      return;
+    }
+
+    showToast('当前环境不支持麦克风录音，请使用 AGY Android 客户端或桌面浏览器', { type: 'error', duration: 3200 });
+  }
+
+  function clearOptimisticRunning(cid) {
+    uiState.optimisticRunningConvIds.delete(cid);
+    const t = uiState.optimisticRunTimers.get(cid);
+    if (t) {
+      clearTimeout(t);
+      uiState.optimisticRunTimers.delete(cid);
+    }
+  }
+
+  function markOptimisticRunning(cid) {
+    clearOptimisticRunning(cid);
+    uiState.optimisticRunningConvIds.add(cid);
+    const timer = setTimeout(() => {
+      uiState.optimisticRunTimers.delete(cid);
+      if (uiState.optimisticRunningConvIds.delete(cid)) {
+        syncSendReadyState();
+        render(store.getState());
+      }
+    }, 8000);
+    uiState.optimisticRunTimers.set(cid, timer);
+  }
+
+  async function stopCurrentConversation(cid) {
+    if (!cid || uiState.stoppingConvIds.has(cid)) return;
+    uiState.stoppingConvIds.add(cid);
+    clearOptimisticRunning(cid);
+    syncSendReadyState();
+    render(store.getState());
+    triggerHaptic();
+    try {
+      const res = await api.stopConversation(cid);
+      const msg =
+        res?.message ||
+        (res?.method === 'bridge' || res?.method === 'desktop'
+          ? '已向桌面端发送停止指令'
+          : '已发送停止指令');
+      showToast(msg, { type: 'success', duration: 2400 });
+      await Promise.allSettled([
+        actions.reloadActiveConversation(true),
+        actions.refreshConversations(),
+      ]);
+    } catch (err) {
+      uiState.stoppingConvIds.delete(cid);
+      showToast(err?.message || '停止生成失败', { type: 'error' });
+    } finally {
+      syncSendReadyState();
+      render(store.getState());
     }
   }
 
@@ -1797,6 +2381,8 @@ export function createChatView({ store, actions }) {
     const st = store.getState();
     pendingEntry.status = 'sending';
     pendingEntry.errorMsg = '';
+    markOptimisticRunning(cid);
+    syncSendReadyState();
     render(store.getState());
     requestAnimationFrame(() => {
       timelineEl.scrollTo({ top: timelineEl.scrollHeight, behavior: 'smooth' });
@@ -1810,8 +2396,10 @@ export function createChatView({ store, actions }) {
       });
       actions.reloadActiveConversation(true);
     } catch (err) {
+      clearOptimisticRunning(cid);
       pendingEntry.status = 'error';
       pendingEntry.errorMsg = err?.message || '发送失败';
+      syncSendReadyState();
       render(store.getState());
       showToast(pendingEntry.errorMsg, { type: 'error' });
     }
@@ -1825,6 +2413,7 @@ export function createChatView({ store, actions }) {
     const prompt = composerInput.value.trim();
     if (!prompt && uiState.attachments.length === 0) return;
 
+    cancelActivePolish('chat');
     const attachments = [...uiState.attachments];
     const effectivePrompt = prompt || `请查看我上传的附件：${attachments.map((a) => a.name).join('、')}`;
 
@@ -1866,12 +2455,13 @@ export function createChatView({ store, actions }) {
       { className: 'composer-card' },
       fileInput,
       attachRow,
+      chatPolishBar.barEl,
       composerInput,
       el(
         'div',
         { className: 'composer-bar' },
-        el('div', { className: 'composer-tools' }, attachBtn, micBtn),
-        el('div', { className: 'composer-right' }, modelChipBtn, sendBtn)
+        el('div', { className: 'composer-tools' }, attachBtn),
+        el('div', { className: 'composer-right' }, modelChipBtn, chatVoiceControl.wrapEl, stopBtn, sendBtn)
       )
     )
   );
@@ -1931,6 +2521,28 @@ export function createChatView({ store, actions }) {
       stNow.filterProjectId ||
       stNow.projects?.[0]?.id ||
       '';
+
+    if (item.kind === 'load-older') {
+      return el(
+        'div',
+        { className: 'load-older-wrap' },
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'load-older-btn',
+            disabled: Boolean(item.loading),
+            onClick: async () => {
+              uiState.preserveScrollBottomDist = timelineEl.scrollHeight - timelineEl.scrollTop;
+              const ok = await actions.loadOlderMessages?.(cid);
+              if (!ok) uiState.preserveScrollBottomDist = null;
+            },
+          },
+          createIcon('chevronUp', 13),
+          el('span', { text: item.loading ? '正在加载更早消息…' : '加载更早消息' })
+        )
+      );
+    }
 
     if (item.kind === 'checkpoint') {
       return el(
@@ -1999,7 +2611,18 @@ export function createChatView({ store, actions }) {
         'div',
         { className: 'running-banner' },
         el('span', { className: 'status-dot is-pulse' }),
-        el('span', { text: 'Antigravity 正在思考与执行中…' })
+        el('span', { text: item.cancelling ? '正在停止生成…' : 'Antigravity 正在思考与执行中…' }),
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'running-stop-btn',
+            disabled: Boolean(item.cancelling),
+            onClick: () => stopCurrentConversation(cid),
+          },
+          createIcon('stop', 10),
+          el('span', { text: item.cancelling ? '停止中' : '停止' })
+        )
       );
     }
 
@@ -2177,50 +2800,142 @@ export function createChatView({ store, actions }) {
       blocks.push(el('div', { className: 'msg-meta-row', text: metaParts.join(' · ') }));
     }
 
-    // Thinking disclosure on 1.5px Execution Spine — ONLY show 中/En toggle when expanded!
+    // Thinking disclosure on 1.5px Execution Spine — auto-open latest, Chinese-first with translation state
     const hasZh = Boolean(step.thinkingZh && String(step.thinkingZh).trim());
     const hasRaw = Boolean(step.thinking && String(step.thinking).trim());
     if (hasZh || hasRaw) {
       const thinkKey = `t-${idx}`;
+      const rawIsChinese = !hasZh && hasRaw && isLikelyChinese(step.thinking);
       const isOpen = uiState.openThinking.has(thinkKey);
-      const showRaw = uiState.showOriginalThinking.has(thinkKey) || !hasZh;
-      const bodyText = showRaw ? step.thinking || step.thinkingZh : step.thinkingZh;
+      const showRaw = uiState.showOriginalThinking.has(thinkKey);
+      const retrying = Boolean(item.retryingTranslate);
+      const translateFailed = Boolean(
+        !hasZh &&
+          !rawIsChinese &&
+          !retrying &&
+          (step.thinkingTranslateError || step.thinkingTranslating === false || item.translateTimedOut)
+      );
 
-      const bodyEl = el('div', {
-        className: 'spine-thinking-body',
-        style: isOpen ? {} : { display: 'none' },
-        text: bodyText,
-      });
+      const getHeadTitle = (openNow, rawNow) => {
+        if (hasZh) {
+          if (openNow) return rawNow ? '思考过程 · 英文原文' : '思考过程 · 中文译文';
+          const preview = String(step.thinkingZh).replace(/\s+/g, ' ').trim();
+          const short = preview.slice(0, 28);
+          return short ? `思考过程 · ${short}${preview.length > 28 ? '…' : ''}` : '思考过程';
+        }
+        if (rawIsChinese) {
+          if (openNow) return '思考过程';
+          const preview = String(step.thinking).replace(/\s+/g, ' ').trim();
+          const short = preview.slice(0, 28);
+          return short ? `思考过程 · ${short}${preview.length > 28 ? '…' : ''}` : '思考过程';
+        }
+        if (translateFailed) return '思考过程 · 译文暂缺';
+        return '思考过程 · 正在翻译为中文…';
+      };
+
+      const bodyEl = el('div', { style: isOpen ? {} : { display: 'none' } });
+      const syncBodyContent = (rawNow) => {
+        if (hasZh) {
+          bodyEl.className = 'spine-thinking-body';
+          bodyEl.textContent = rawNow ? (step.thinking || step.thinkingZh) : step.thinkingZh;
+        } else if (rawIsChinese) {
+          bodyEl.className = 'spine-thinking-body';
+          bodyEl.textContent = step.thinking;
+        } else if (rawNow) {
+          bodyEl.className = 'spine-thinking-body';
+          bodyEl.textContent = step.thinking;
+        } else if (translateFailed) {
+          bodyEl.className = 'spine-thinking-placeholder';
+          bodyEl.textContent = '思考过程译文暂缺，可点击「重试翻译」或「看原文」。';
+        } else {
+          bodyEl.className = 'spine-thinking-placeholder';
+          bodyEl.textContent = '正在将英文思考过程实时翻译为简体中文…';
+        }
+      };
+      syncBodyContent(showRaw);
 
       const chevWrap = el('span', { className: 'row-gap' }, createIcon(isOpen ? 'chevronDown' : 'chevronRight', 13));
       const headLabel = el('span', {
         className: 'spine-label',
-        text: isOpen && hasZh ? (showRaw ? '思考过程 · 英文原文' : '思考过程 · 中文译文') : '思考过程',
+        text: getHeadTitle(isOpen, showRaw),
       });
 
-      const langBtn =
-        hasZh && hasRaw
-          ? el('button', {
-              type: 'button',
-              className: 'spine-lang-btn',
-              style: isOpen ? {} : { display: 'none' },
-              text: showRaw ? '中' : 'En',
-              title: showRaw ? '切换中文译文' : '查看英文原文',
-              onClick: () => {
-                if (uiState.showOriginalThinking.has(thinkKey)) {
-                  uiState.showOriginalThinking.delete(thinkKey);
-                  langBtn.textContent = 'En';
-                  headLabel.textContent = '思考过程 · 中文译文';
-                  bodyEl.textContent = step.thinkingZh;
-                } else {
-                  uiState.showOriginalThinking.add(thinkKey);
-                  langBtn.textContent = '中';
-                  headLabel.textContent = '思考过程 · 英文原文';
-                  bodyEl.textContent = step.thinking;
-                }
-              },
-            })
-          : null;
+      const headActions = el('div', { className: 'spine-head-actions' });
+
+      let langBtn = null;
+      if (hasZh && hasRaw) {
+        langBtn = el('button', {
+          type: 'button',
+          className: 'spine-lang-btn',
+          style: isOpen ? {} : { display: 'none' },
+          text: showRaw ? '中文' : '原文',
+          title: showRaw ? '切换中文译文' : '查看英文原文',
+          onClick: () => {
+            if (uiState.showOriginalThinking.has(thinkKey)) {
+              uiState.showOriginalThinking.delete(thinkKey);
+              langBtn.textContent = '原文';
+              headLabel.textContent = getHeadTitle(true, false);
+              syncBodyContent(false);
+            } else {
+              uiState.showOriginalThinking.add(thinkKey);
+              langBtn.textContent = '中文';
+              headLabel.textContent = getHeadTitle(true, true);
+              syncBodyContent(true);
+            }
+          },
+        });
+        headActions.appendChild(langBtn);
+      } else if (!hasZh && !rawIsChinese && hasRaw) {
+        langBtn = el('button', {
+          type: 'button',
+          className: 'spine-lang-btn',
+          style: isOpen ? {} : { display: 'none' },
+          text: showRaw ? '译文态' : '看原文',
+          title: showRaw ? '切回中文翻译提示' : '查看英文原文',
+          onClick: () => {
+            if (uiState.showOriginalThinking.has(thinkKey)) {
+              uiState.showOriginalThinking.delete(thinkKey);
+              langBtn.textContent = '看原文';
+              syncBodyContent(false);
+            } else {
+              uiState.showOriginalThinking.add(thinkKey);
+              langBtn.textContent = '译文态';
+              syncBodyContent(true);
+            }
+          },
+        });
+        headActions.appendChild(langBtn);
+
+        if (translateFailed || retrying) {
+          const retryBtn = el('button', {
+            type: 'button',
+            className: 'spine-retry-btn',
+            disabled: retrying,
+            text: retrying ? '翻译中…' : '重试翻译',
+            onClick: async (ev) => {
+              ev.stopPropagation();
+              if (uiState.retryingThinkingKeys.has(thinkKey)) return;
+              uiState.retryingThinkingKeys.add(thinkKey);
+              uiState.openThinking.add(thinkKey);
+              uiState.closedThinking.delete(thinkKey);
+              uiState.thinkingFirstSeenAt.set(`${cid}:${idx}`, Date.now());
+              uiState.renderVersion += 1;
+              render(store.getState());
+              try {
+                await api.translateThinking(cid, { stepIndexes: [idx], force: true });
+                await actions.reloadActiveConversation(true);
+              } catch (err) {
+                showToast(err?.message || '重试翻译失败', { type: 'error' });
+              } finally {
+                uiState.retryingThinkingKeys.delete(thinkKey);
+                uiState.renderVersion += 1;
+                render(store.getState());
+              }
+            },
+          });
+          headActions.appendChild(retryBtn);
+        }
+      }
 
       const toggleBtn = el(
         'button',
@@ -2229,12 +2944,17 @@ export function createChatView({ store, actions }) {
           className: 'spine-toggle-btn',
           onClick: () => {
             const nowOpen = !uiState.openThinking.has(thinkKey);
-            if (nowOpen) uiState.openThinking.add(thinkKey);
-            else uiState.openThinking.delete(thinkKey);
+            if (nowOpen) {
+              uiState.openThinking.add(thinkKey);
+              uiState.closedThinking.delete(thinkKey);
+            } else {
+              uiState.openThinking.delete(thinkKey);
+              uiState.closedThinking.add(thinkKey);
+            }
             bodyEl.style.display = nowOpen ? 'block' : 'none';
             if (langBtn) langBtn.style.display = nowOpen ? 'inline-flex' : 'none';
-            const curRaw = uiState.showOriginalThinking.has(thinkKey) || !hasZh;
-            headLabel.textContent = nowOpen && hasZh ? (curRaw ? '思考过程 · 英文原文' : '思考过程 · 中文译文') : '思考过程';
+            const curRaw = uiState.showOriginalThinking.has(thinkKey);
+            headLabel.textContent = getHeadTitle(nowOpen, curRaw);
             clear(chevWrap);
             chevWrap.appendChild(createIcon(nowOpen ? 'chevronDown' : 'chevronRight', 13));
           },
@@ -2244,7 +2964,12 @@ export function createChatView({ store, actions }) {
       );
 
       blocks.push(
-        el('div', { className: 'spine-block' }, el('div', { className: 'spine-head' }, toggleBtn, langBtn), bodyEl)
+        el(
+          'div',
+          { className: 'spine-block' },
+          el('div', { className: 'spine-head' }, toggleBtn, headActions.childNodes.length > 0 ? headActions : null),
+          bodyEl
+        )
       );
     }
 
@@ -2441,6 +3166,9 @@ export function createChatView({ store, actions }) {
     if (!hasActive) {
       uiState.lastConvId = null;
       uiState.renderedNodes.clear();
+      uiState.lastSubbarSig = '';
+      uiState.lastWarroomSig = '';
+      uiState.lastTimelineSig = '';
       clear(subbarHost);
       clear(warroomHost);
       composerWrap.style.display = 'none';
@@ -2456,32 +3184,47 @@ export function createChatView({ store, actions }) {
         }
       }
 
-      // Single crisp 52px canvas header on desktop welcome stage
-      clear(headerEl);
-      headerEl.appendChild(
-        el(
-          'div',
-          { className: 'chat-header-left' },
-          el('span', { className: 'muted-sm', text: '新任务' })
-        )
-      );
-      headerEl.appendChild(
-        el(
-          'div',
-          { className: 'chat-header-actions' },
+      // Single crisp 52px canvas header on desktop welcome stage (memoized)
+      const welcomeHeaderSig = `welcome|${state.pipOpen ? 1 : 0}|${uiState.welcomeProjectId || ''}`;
+      if (welcomeHeaderSig !== uiState.lastHeaderSig) {
+        uiState.lastHeaderSig = welcomeHeaderSig;
+        clear(headerEl);
+        headerEl.appendChild(
           el(
-            'button',
-            {
-              type: 'button',
-              className: 'icon-btn is-compact',
-              title: '工作区文件',
-              'aria-label': '工作区文件',
-              onClick: () => actions.openFilesDrawer({ scope: 'workspace', projectId: uiState.welcomeProjectId }),
-            },
-            createIcon('folder', 17)
+            'div',
+            { className: 'chat-header-left' },
+            el('span', { className: 'muted-sm', text: '新任务' })
           )
-        )
-      );
+        );
+        headerEl.appendChild(
+          el(
+            'div',
+            { className: 'chat-header-actions' },
+            el(
+              'button',
+              {
+                type: 'button',
+                className: state.pipOpen ? 'icon-btn is-compact is-active' : 'icon-btn is-compact',
+                title: '桌面画中画',
+                'aria-label': '桌面画中画',
+                onClick: () => actions.togglePip?.(),
+              },
+              createIcon('pip', 16)
+            ),
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'icon-btn is-compact',
+                title: '工作区文件',
+                'aria-label': '工作区文件',
+                onClick: () => actions.openFilesDrawer({ scope: 'workspace', projectId: uiState.welcomeProjectId }),
+              },
+              createIcon('folder', 17)
+            )
+          )
+        );
+      }
 
       syncWelcomeMeta(state);
       if (!uiState.welcomeMounted || timelineInner.firstChild !== welcomeStage) {
@@ -2502,17 +3245,36 @@ export function createChatView({ store, actions }) {
     const steps = detail?.steps || [];
     const subagents = detail?.subagents || [];
     const artifacts = detail?.artifacts || [];
-    const running = isRunningState(conv.runState);
+
+    if (isRunningState(conv.runState) || isCancellingState(conv.runState)) {
+      clearOptimisticRunning(conv.id);
+    } else {
+      uiState.stoppingConvIds.delete(conv.id);
+    }
+
+    const isCancelling = isCancellingState(conv.runState) || uiState.stoppingConvIds.has(conv.id);
+    const running =
+      isRunningState(conv.runState) ||
+      isCancellingState(conv.runState) ||
+      uiState.optimisticRunningConvIds.has(conv.id);
 
     const switchedConv = uiState.lastConvId !== conv.id;
     if (switchedConv) {
       uiState.lastConvId = conv.id;
       uiState.renderedNodes.clear();
+      uiState.openThinking.clear();
+      uiState.closedThinking.clear();
+      uiState.showOriginalThinking.clear();
+      uiState.retryingThinkingKeys.clear();
+      uiState.lastHeaderSig = '';
+      uiState.lastSubbarSig = '';
+      uiState.lastWarroomSig = '';
+      uiState.lastTimelineSig = '';
+      uiState.preserveScrollBottomDist = null;
       clear(timelineInner);
       // Restore per-conversation draft
       composerInput.value = loadDraft(conv.id);
       autoResizeTextarea(composerInput, 26);
-      syncSendReadyState();
     }
 
     // Consume queued attachments (e.g. from Monitor Capture-to-Chat)
@@ -2525,108 +3287,157 @@ export function createChatView({ store, actions }) {
       }
     }
 
-    // Single Crisp Chat Header (Zero Double-Header!)
-    clear(headerEl);
-    const subParts = [
-      el('span', { className: running ? 'status-dot is-pulse' : 'status-dot is-live' }),
-      el('span', { text: running ? '运行中' : '就绪' }),
-    ];
-    if (conv.projectName) {
-      subParts.push(el('span', { text: `· ${conv.projectName}` }));
-    }
+    syncSendReadyState();
 
-    const leftGroup = el(
-      'div',
-      { className: 'chat-header-left' },
-      el(
-        'button',
-        {
-          type: 'button',
-          className: 'icon-btn is-compact mobile-only',
-          'aria-label': '返回会话列表',
-          onClick: () => actions.clearActiveConversation(),
-        },
-        createIcon('back', 20)
-      ),
-      el(
+    // Single Crisp Chat Header (Memoized)
+    const headerSig = [
+      conv.id,
+      conv.title || '',
+      conv.projectName || '',
+      running ? 1 : 0,
+      isCancelling ? 1 : 0,
+      subagents.length,
+      artifacts.length,
+      state.pipOpen ? 1 : 0,
+    ].join('|');
+
+    if (headerSig !== uiState.lastHeaderSig) {
+      uiState.lastHeaderSig = headerSig;
+      clear(headerEl);
+      const subParts = [
+        el('span', { className: running ? 'status-dot is-pulse' : 'status-dot is-live' }),
+        el('span', { text: isCancelling ? '停止中' : running ? '运行中' : '就绪' }),
+      ];
+      if (conv.projectName) {
+        subParts.push(el('span', { text: `· ${conv.projectName}` }));
+      }
+
+      const leftGroup = el(
         'div',
-        { className: 'chat-header-title-wrap' },
-        el('div', { className: 'chat-header-title', text: conv.title || '未命名会话' }),
-        el('div', { className: 'chat-header-sub' }, subParts)
-      )
-    );
+        { className: 'chat-header-left' },
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'icon-btn is-compact mobile-only',
+            'aria-label': '返回会话列表',
+            onClick: () => actions.clearActiveConversation(),
+          },
+          createIcon('back', 20)
+        ),
+        el(
+          'div',
+          { className: 'chat-header-title-wrap' },
+          el('div', { className: 'chat-header-title', text: conv.title || '未命名会话' }),
+          el('div', { className: 'chat-header-sub' }, subParts)
+        )
+      );
 
-    const rightGroup = el('div', { className: 'chat-header-actions' });
-    if (subagents.length > 0) {
+      const rightGroup = el('div', { className: 'chat-header-actions' });
+      if (subagents.length > 0) {
+        rightGroup.appendChild(
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn-secondary btn-sm',
+              onClick: () => openSubagentsModal(subagents),
+            },
+            createIcon('fleet', 13),
+            el('span', { text: `子代理 ${subagents.length}` })
+          )
+        );
+      }
+
       rightGroup.appendChild(
         el(
           'button',
           {
             type: 'button',
             className: 'btn btn-secondary btn-sm',
-            onClick: () => openSubagentsModal(subagents),
+            onClick: () => actions.openFilesDrawer({ scope: 'artifacts', conversationId: conv.id, projectId: conv.projectId }),
           },
-          createIcon('fleet', 13),
-          el('span', { text: `子代理 ${subagents.length}` })
+          createIcon('file', 13),
+          el('span', { text: artifacts.length > 0 ? `产物 ${artifacts.length}` : '产物' })
         )
       );
-    }
 
-    rightGroup.appendChild(
-      el(
-        'button',
-        {
-          type: 'button',
-          className: 'btn btn-secondary btn-sm',
-          onClick: () => actions.openFilesDrawer({ scope: 'artifacts', conversationId: conv.id, projectId: conv.projectId }),
-        },
-        createIcon('file', 13),
-        el('span', { text: artifacts.length > 0 ? `产物 ${artifacts.length}` : '产物' })
-      )
-    );
-
-    rightGroup.appendChild(
-      el(
-        'button',
-        {
-          type: 'button',
-          className: 'icon-btn is-compact',
-          title: '工作区文件',
-          'aria-label': '工作区文件',
-          onClick: () => actions.openFilesDrawer({ scope: 'workspace', conversationId: conv.id, projectId: conv.projectId }),
-        },
-        createIcon('folder', 17)
-      )
-    );
-
-    headerEl.appendChild(leftGroup);
-    headerEl.appendChild(rightGroup);
-
-    // Parent Subagent Breadcrumb
-    clear(subbarHost);
-    if (conv.parentConversationId) {
-      const parentConv = (state.conversations || []).find((c) => c.id === conv.parentConversationId);
-      const parentText = parentConv?.title ? `返回主会话 · ${parentConv.title}` : '返回主会话';
-      subbarHost.appendChild(
+      rightGroup.appendChild(
         el(
-          'div',
-          { className: 'chat-subbar' },
-          el(
-            'button',
-            {
-              type: 'button',
-              className: 'subbar-back-btn',
-              onClick: () => actions.selectConversation(conv.parentConversationId),
-            },
-            createIcon('cornerUpLeft', 13),
-            el('span', { text: parentText })
-          )
+          'button',
+          {
+            type: 'button',
+            className: state.pipOpen ? 'icon-btn is-compact is-active' : 'icon-btn is-compact',
+            title: '桌面画中画',
+            'aria-label': '桌面画中画',
+            onClick: () => actions.togglePip?.(),
+          },
+          createIcon('pip', 16)
         )
       );
+
+      rightGroup.appendChild(
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'icon-btn is-compact',
+            title: '工作区文件',
+            'aria-label': '工作区文件',
+            onClick: () => actions.openFilesDrawer({ scope: 'workspace', conversationId: conv.id, projectId: conv.projectId }),
+          },
+          createIcon('folder', 17)
+        )
+      );
+
+      headerEl.appendChild(leftGroup);
+      headerEl.appendChild(rightGroup);
     }
 
-    // Fleet War Room Switcher Bar
-    renderWarRoomBar(state, conv);
+    // Parent Subagent Breadcrumb (Memoized)
+    const parentConv = conv.parentConversationId
+      ? (state.conversations || []).find((c) => c.id === conv.parentConversationId)
+      : null;
+    const subbarSig = `${conv.parentConversationId || ''}|${parentConv?.title || ''}`;
+    if (subbarSig !== uiState.lastSubbarSig) {
+      uiState.lastSubbarSig = subbarSig;
+      clear(subbarHost);
+      if (conv.parentConversationId) {
+        const parentText = parentConv?.title ? `返回主会话 · ${parentConv.title}` : '返回主会话';
+        subbarHost.appendChild(
+          el(
+            'div',
+            { className: 'chat-subbar' },
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'subbar-back-btn',
+                onClick: () => actions.selectConversation(conv.parentConversationId),
+              },
+              createIcon('cornerUpLeft', 13),
+              el('span', { text: parentText })
+            )
+          )
+        );
+      }
+    }
+
+    // Fleet War Room Switcher Bar (Memoized)
+    const warFleet = findFleetForConversation(state.fleets, conv);
+    const warConvMap = warFleet ? new Map((state.conversations || []).map((c) => [c.id, c])) : null;
+    const warroomSig = warFleet
+      ? `${conv.id}|${warFleet.id}|${warFleet.synthesizerConversationId || ''}|${state.composerModel || ''}|${(warFleet.agents || [])
+          .map((a) => {
+            const lc = a.conversationId ? warConvMap.get(a.conversationId) : null;
+            return `${a.conversationId || ''}:${lc?.runState || a.status || ''}:${a.error || ''}`;
+          })
+          .join(',')}`
+      : 'none';
+    if (warroomSig !== uiState.lastWarroomSig) {
+      uiState.lastWarroomSig = warroomSig;
+      renderWarRoomBar(state, conv);
+    }
 
     // Deduplicate optimistic pending messages against arrived transcript steps
     const rawPending = uiState.pendingByConv.get(conv.id) || [];
@@ -2635,13 +3446,9 @@ export function createChatView({ store, actions }) {
       uiState.pendingByConv.set(conv.id, remainingPending);
     }
 
-    // Check near-bottom BEFORE incremental DOM updates
-    const nearBottom =
-      switchedConv ||
-      timelineEl.scrollHeight - timelineEl.scrollTop - timelineEl.clientHeight < 120;
-
     // Empty / loading placeholder
     if (steps.length === 0 && remainingPending.length === 0) {
+      uiState.lastTimelineSig = '';
       const placeholderKey = state.loadingConversation ? '__loading__' : '__empty__';
       if (!uiState.renderedNodes.has(placeholderKey) || uiState.renderedNodes.size !== 1) {
         uiState.renderedNodes.clear();
@@ -2666,14 +3473,78 @@ export function createChatView({ store, actions }) {
       return;
     }
 
-    // Incremental DOM Reconciliation by stable key (preserves text selection, code copy, scroll!)
-    const desiredItems = [
-      ...groupTimelineItems(steps),
-      ...remainingPending.map((pending) => ({ kind: 'pending', key: `pending-${pending.localId}`, pending })),
-    ];
-    if (running) {
-      desiredItems.push({ kind: 'running', key: '__running__' });
+    // Build desired timeline items (load-older + grouped steps + pending + running)
+    const desiredItems = [];
+    if (detail?.hasMore) {
+      desiredItems.push({
+        kind: 'load-older',
+        key: '__load_older__',
+        loading: Boolean(state.loadingOlderConversation),
+        totalSteps: detail.totalSteps || 0,
+        shownCount: steps.length,
+      });
     }
+    desiredItems.push(...groupTimelineItems(steps));
+    for (const pending of remainingPending) {
+      desiredItems.push({ kind: 'pending', key: `pending-${pending.localId}`, pending });
+    }
+    if (running) {
+      desiredItems.push({ kind: 'running', key: '__running__', cancelling: isCancelling });
+    }
+
+    // Identify last assistant step with thinking for forced-visible auto-expand
+    let lastThinkingItem = null;
+    const nowMs = Date.now();
+    for (const it of desiredItems) {
+      if (it.kind !== 'assistant') continue;
+      const stp = it.step;
+      const hasThink = Boolean(
+        (stp.thinkingZh && String(stp.thinkingZh).trim()) ||
+          (stp.thinking && String(stp.thinking).trim())
+      );
+      if (hasThink) {
+        lastThinkingItem = it;
+        const idx = stp.stepIndex ?? 0;
+        const tKey = `t-${idx}`;
+        it.retryingTranslate = uiState.retryingThinkingKeys.has(tKey);
+        if (!stp.thinkingZh && stp.thinking && !isLikelyChinese(stp.thinking)) {
+          const seenKey = `${conv.id}:${idx}`;
+          if (!uiState.thinkingFirstSeenAt.has(seenKey)) {
+            uiState.thinkingFirstSeenAt.set(seenKey, nowMs);
+            if (stp.thinkingTranslating === undefined && !stp.thinkingTranslateError) {
+              setTimeout(() => {
+                if (store.getState().activeConversationId === conv.id) {
+                  uiState.renderVersion += 1;
+                  render(store.getState());
+                }
+              }, 12_500);
+            }
+          }
+          const seenAt = uiState.thinkingFirstSeenAt.get(seenKey) || nowMs;
+          it.translateTimedOut = nowMs - seenAt >= 12_000;
+        }
+      }
+    }
+    if (lastThinkingItem) {
+      lastThinkingItem.isLastThinking = true;
+      const lastThinkKey = `t-${lastThinkingItem.step.stepIndex ?? 0}`;
+      if (!uiState.closedThinking.has(lastThinkKey)) {
+        uiState.openThinking.add(lastThinkKey);
+      }
+    }
+
+    // Dirty-slice Memoization: skip entire timeline reconciliation if signature unchanged
+    const itemSigs = desiredItems.map((it) => computeTimelineItemSig(it));
+    const timelineSig = `${conv.id}|${uiState.renderVersion}|${itemSigs.join('\n')}`;
+    if (!switchedConv && timelineSig === uiState.lastTimelineSig) {
+      return;
+    }
+    uiState.lastTimelineSig = timelineSig;
+
+    // Check near-bottom BEFORE incremental DOM updates
+    const nearBottom =
+      switchedConv ||
+      timelineEl.scrollHeight - timelineEl.scrollTop - timelineEl.clientHeight < 120;
 
     const desiredKeySet = new Set(desiredItems.map((it) => it.key));
 
@@ -2690,7 +3561,7 @@ export function createChatView({ store, actions }) {
     let anyChanged = false;
     for (let i = 0; i < desiredItems.length; i += 1) {
       const item = desiredItems[i];
-      const sig = computeTimelineItemSig(item);
+      const sig = itemSigs[i];
       const existing = uiState.renderedNodes.get(item.key);
       const refNode = timelineInner.childNodes[i] || null;
 
@@ -2711,7 +3582,12 @@ export function createChatView({ store, actions }) {
       anyChanged = true;
     }
 
-    if ((anyChanged || switchedConv) && nearBottom) {
+    if (uiState.preserveScrollBottomDist !== null) {
+      const savedDist = uiState.preserveScrollBottomDist;
+      uiState.preserveScrollBottomDist = null;
+      timelineEl.scrollTop = Math.max(0, timelineEl.scrollHeight - savedDist);
+      updateScrollBtn();
+    } else if ((anyChanged || switchedConv) && nearBottom) {
       requestAnimationFrame(() => {
         timelineEl.scrollTop = timelineEl.scrollHeight;
         updateScrollBtn();

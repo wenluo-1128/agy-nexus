@@ -6,6 +6,10 @@ const DEFAULT_MAX_CLIENTS = 10;
 const DEFAULT_MAX_DESKTOP_INPUTS_PER_SEC = 40;
 const DEFAULT_SWEEP_INTERVAL_MS = 30_000;
 const MAX_DESKTOP_LEASE_SEC = 600;
+const MAX_CLIENT_MISSED_PINGS = 3;
+const MAX_RECENT_NOTIFICATIONS = 30;
+const REMOTE_TASK_ZOMBIE_TTL_MS = 2 * 60 * 60 * 1000;
+const FAST_COMPLETE_MIN_AGE_MS = 1500;
 
 function safeSend(ws, obj) {
   if (!ws || ws.readyState !== WS_OPEN) return false;
@@ -37,6 +41,7 @@ export class RelayHub {
     this.onAudit = typeof onAudit === 'function' ? onAudit : null;
 
     this.bridgeWs = null;
+    this.bridgeAlive = false;
     this.bridgeInfo = {
       online: false,
       bridgeId: null,
@@ -53,10 +58,16 @@ export class RelayHub {
     this.pendingRpc = new Map();
     this.clients = new Map();
     this.lastWatchKey = '';
-    this.lastDesktopConfig = { enabled: false, fps: 1.5, quality: 55, maxWidth: 960, screenId: '0' };
+    this.lastDesktopConfig = { enabled: false, fps: 1.5, quality: 84, maxWidth: 1600, screenId: '0' };
 
     this.desktopLease = null; // { jti, expiresAtMs }
     this.desktopLeaseTimer = null;
+    this._leaseSeq = 0;
+    this._pendingUnlocks = new Map(); // jti -> in-flight count
+
+    this.remoteTasks = new Map(); // conversationId -> { state, title, dispatchedAt, lastUpdateAt, stopping }
+    this.notificationSeq = 0;
+    this.recentNotifications = [];
 
     this._sweepTimer = setInterval(() => {
       this.sweepClients();
@@ -120,13 +131,8 @@ export class RelayHub {
     }
   }
 
-  async unlockDesktopAsync(jti, ttlSec = MAX_DESKTOP_LEASE_SEC) {
-    const clampedTtl = Math.max(1, Math.min(MAX_DESKTOP_LEASE_SEC, Math.floor(Number(ttlSec) || MAX_DESKTOP_LEASE_SEC)));
-    if (this.isBridgeOnline()) {
-      await this.callBridge('desktop.arm', { armed: true, ttlSec: clampedTtl }, { timeoutMs: 8000 });
-    }
+  _setDesktopLease(ownerJti, clampedTtl) {
     const expiresAtMs = this.nowFn() + clampedTtl * 1000;
-    const ownerJti = String(jti || '');
     this.desktopLease = { jti: ownerJti, expiresAtMs };
     this._clearLeaseTimer();
     this.desktopLeaseTimer = setTimeout(() => {
@@ -142,31 +148,58 @@ export class RelayHub {
     };
     this._notifyOwnerLockChanged(ownerJti, res);
     return res;
+  }
+
+  async unlockDesktopAsync(jti, ttlSec = MAX_DESKTOP_LEASE_SEC, { epoch = null } = {}) {
+    const clampedTtl = Math.max(1, Math.min(MAX_DESKTOP_LEASE_SEC, Math.floor(Number(ttlSec) || MAX_DESKTOP_LEASE_SEC)));
+    const ownerJti = String(jti || '');
+    const mySeq = ++this._leaseSeq;
+    const wasOnline = this.isBridgeOnline();
+    if (ownerJti) {
+      this._pendingUnlocks.set(ownerJti, (this._pendingUnlocks.get(ownerJti) || 0) + 1);
+    }
+    try {
+      if (wasOnline) {
+        await this.callBridge('desktop.arm', { armed: true, ttlSec: clampedTtl }, { timeoutMs: 8000 });
+      }
+    } finally {
+      if (ownerJti) {
+        const left = (this._pendingUnlocks.get(ownerJti) || 1) - 1;
+        if (left <= 0) this._pendingUnlocks.delete(ownerJti);
+        else this._pendingUnlocks.set(ownerJti, left);
+      }
+    }
+
+    if (this.isSessionValid && !this.isSessionValid({ jti: ownerJti || null, epoch })) {
+      if (mySeq === this._leaseSeq) {
+        this._fireBridgeCommand('desktop.arm', { armed: false, ttlSec: 0 });
+      }
+      const err = new Error('Session expired or revoked');
+      err.status = 401;
+      err.code = 'UNAUTHORIZED';
+      throw err;
+    }
+
+    if (mySeq !== this._leaseSeq || (wasOnline && !this.isBridgeOnline())) {
+      const err = new Error('Desktop unlock aborted');
+      err.status = 409;
+      err.code = 'DESKTOP_LOCKED';
+      throw err;
+    }
+
+    return this._setDesktopLease(ownerJti, clampedTtl);
   }
 
   unlockDesktop(jti, ttlSec = MAX_DESKTOP_LEASE_SEC) {
     const clampedTtl = Math.max(1, Math.min(MAX_DESKTOP_LEASE_SEC, Math.floor(Number(ttlSec) || MAX_DESKTOP_LEASE_SEC)));
-    const expiresAtMs = this.nowFn() + clampedTtl * 1000;
     const ownerJti = String(jti || '');
-    this.desktopLease = { jti: ownerJti, expiresAtMs };
-    this._clearLeaseTimer();
-    this.desktopLeaseTimer = setTimeout(() => {
-      this.lockDesktop('expired');
-    }, clampedTtl * 1000);
-    if (typeof this.desktopLeaseTimer.unref === 'function') {
-      this.desktopLeaseTimer.unref();
-    }
+    this._leaseSeq += 1;
     this._fireBridgeCommand('desktop.arm', { armed: true, ttlSec: clampedTtl });
-    const res = {
-      unlocked: true,
-      expiresAt: new Date(expiresAtMs).toISOString(),
-      ttlSec: clampedTtl,
-    };
-    this._notifyOwnerLockChanged(ownerJti, res);
-    return res;
+    return this._setDesktopLease(ownerJti, clampedTtl);
   }
 
   lockDesktop(reason = 'manual') {
+    this._leaseSeq += 1;
     const wasUnlocked = Boolean(this.desktopLease);
     this.desktopLease = null;
     this._clearLeaseTimer();
@@ -178,7 +211,9 @@ export class RelayHub {
   }
 
   lockDesktopIfOwner(jti, reason = 'owner_disconnected') {
-    if (jti && this.desktopLease && this.desktopLease.jti === jti) {
+    const ownsActive = Boolean(jti && this.desktopLease && this.desktopLease.jti === jti);
+    const ownsPending = Boolean(jti && this._pendingUnlocks.has(jti));
+    if (ownsActive || ownsPending) {
       if (reason === 'ws_disconnect' || reason === 'ws_timeout') {
         // Keep lease alive if this same authenticated session still has another open WS tab/connection
         for (const meta of this.clients.values()) {
@@ -206,6 +241,7 @@ export class RelayHub {
     }
 
     this.bridgeWs = ws;
+    this.bridgeAlive = true;
     this.bridgeInfo = {
       online: true,
       bridgeId: null,
@@ -220,20 +256,19 @@ export class RelayHub {
       desktopArmedUntil: null,
     };
 
+    ws.on('pong', () => {
+      if (this.bridgeWs !== ws) return;
+      this.bridgeAlive = true;
+      this.bridgeInfo.lastSeenAt = this.nowFn();
+    });
+
     ws.on('message', (raw) => {
       this._onBridgeMessage(ws, raw);
     });
 
     ws.on('close', () => {
       if (this.bridgeWs !== ws) return;
-      this.bridgeWs = null;
-      this.bridgeInfo.online = false;
-      this.bridgeInfo.lsConnected = false;
-      this.bridgeInfo.desktopArmed = false;
-      this.bridgeInfo.desktopArmedUntil = null;
-      this._rejectAllPending('Local Antigravity bridge disconnected');
-      this.lockDesktop('bridge_disconnected');
-      this.broadcastEvent('bridge.status', this.getBridgeInfo());
+      this._detachCurrentBridge('Local Antigravity bridge disconnected', 'bridge_disconnected');
     });
 
     ws.on('error', () => {
@@ -241,8 +276,21 @@ export class RelayHub {
     });
   }
 
+  _detachCurrentBridge(rpcErrorMsg, lockReason) {
+    this.bridgeWs = null;
+    this.bridgeAlive = false;
+    this.bridgeInfo.online = false;
+    this.bridgeInfo.lsConnected = false;
+    this.bridgeInfo.desktopArmed = false;
+    this.bridgeInfo.desktopArmedUntil = null;
+    this._rejectAllPending(rpcErrorMsg);
+    this.lockDesktop(lockReason);
+    this.broadcastEvent('bridge.status', this.getBridgeInfo());
+  }
+
   _onBridgeMessage(ws, raw) {
     if (this.bridgeWs !== ws) return;
+    this.bridgeAlive = true;
     let msg;
     try {
       msg = JSON.parse(String(raw));
@@ -323,9 +371,23 @@ export class RelayHub {
             safeSend(clientWs, { type: 'event', event: 'transcript.delta', data: msg.data });
           }
         }
+        if (targetCid && typeof msg.data?.runState === 'string') {
+          this._advanceRemoteTask(targetCid, msg.data.runState);
+        }
         return;
       }
       this.broadcastEvent(msg.event, msg.data);
+      if (msg.event === 'conversations.updated' && Array.isArray(msg.data?.conversations)) {
+        for (const conv of msg.data.conversations) {
+          if (conv && typeof conv.id === 'string' && conv.id) {
+            this._advanceRemoteTask(conv.id, conv.runState, {
+              title: conv.title,
+              summary: conv.summary,
+              updateTime: conv.updateTime,
+            });
+          }
+        }
+      }
     }
   }
 
@@ -392,12 +454,13 @@ export class RelayHub {
 
     const meta = {
       watchedConversationId: null,
-      desktop: { enabled: false, fps: 1.5, quality: 55, maxWidth: 960, screenId: '0', updatedAt: 0 },
+      desktop: { enabled: false, fps: 1.5, quality: 84, maxWidth: 1600, screenId: '0', updatedAt: 0 },
       jti: typeof session?.jti === 'string' && session.jti ? session.jti : null,
       exp: typeof session?.exp === 'number' && Number.isFinite(session.exp) ? session.exp : null,
       epoch: typeof session?.epoch === 'number' && Number.isFinite(session.epoch) ? session.epoch : null,
       ip: String(ip || ''),
       alive: true,
+      missedPings: 0,
       inputTimestamps: [],
     };
     this.clients.set(ws, meta);
@@ -405,14 +468,18 @@ export class RelayHub {
       type: 'hello',
       bridge: this.getBridgeInfo(),
       desktopLock: this.getDesktopLockState(meta.jti),
+      latestNotificationSeq: this.notificationSeq,
+      activeRemoteTasksCount: this.getActiveRemoteTasksCount(),
     });
 
     ws.on('pong', () => {
       meta.alive = true;
+      meta.missedPings = 0;
     });
 
     ws.on('message', (raw) => {
       meta.alive = true;
+      meta.missedPings = 0;
       this._onClientMessage(ws, raw);
     });
 
@@ -469,8 +536,8 @@ export class RelayHub {
       meta.desktop = {
         enabled: Boolean(msg.enabled),
         fps: Math.max(0.5, Math.min(5, Number(msg.fps) || 1.5)),
-        quality: Math.max(20, Math.min(90, Number(msg.quality) || 55)),
-        maxWidth: Math.max(480, Math.min(1920, Number(msg.maxWidth) || 960)),
+        quality: Math.max(20, Math.min(95, Number(msg.quality) || 84)),
+        maxWidth: Math.max(480, Math.min(2560, Number(msg.maxWidth) || 1600)),
         screenId: cleanScreenId,
         updatedAt: this.nowFn(),
       };
@@ -561,22 +628,32 @@ export class RelayHub {
 
       if (typeof clientWs.ping === 'function') {
         if (!meta.alive) {
-          this.clients.delete(clientWs);
-          removedAny = true;
-          if (meta.jti) {
-            this.lockDesktopIfOwner(meta.jti, 'ws_timeout');
-          }
-          try {
-            if (typeof clientWs.terminate === 'function') {
-              clientWs.terminate();
-            } else {
-              clientWs.close(4002, 'Heartbeat timeout');
+          meta.missedPings += 1;
+          if (meta.missedPings >= MAX_CLIENT_MISSED_PINGS) {
+            this.clients.delete(clientWs);
+            removedAny = true;
+            if (meta.jti) {
+              this.lockDesktopIfOwner(meta.jti, 'ws_timeout');
             }
-          } catch {
-            // ignore
+            try {
+              if (typeof clientWs.terminate === 'function') {
+                clientWs.terminate();
+              } else {
+                clientWs.close(4002, 'Heartbeat timeout');
+              }
+            } catch {
+              // ignore
+            }
+          } else {
+            try {
+              clientWs.ping();
+            } catch {
+              // ignore
+            }
           }
         } else {
           meta.alive = false;
+          meta.missedPings = 0;
           try {
             clientWs.ping();
           } catch {
@@ -589,6 +666,29 @@ export class RelayHub {
     if (removedAny) {
       this._syncWatchState();
       this._syncDesktopStreamState();
+    }
+
+    if (this.bridgeWs && typeof this.bridgeWs.ping === 'function') {
+      if (!this.bridgeAlive) {
+        const staleWs = this.bridgeWs;
+        this._detachCurrentBridge('Local Antigravity bridge heartbeat timeout', 'bridge_timeout');
+        try {
+          if (typeof staleWs.terminate === 'function') {
+            staleWs.terminate();
+          } else {
+            staleWs.close(4002, 'Bridge heartbeat timeout');
+          }
+        } catch {
+          // ignore
+        }
+      } else {
+        this.bridgeAlive = false;
+        try {
+          this.bridgeWs.ping();
+        } catch {
+          // ignore
+        }
+      }
     }
   }
 
@@ -677,6 +777,119 @@ export class RelayHub {
     if (changed) {
       this.lastDesktopConfig = next;
       this._fireBridgeCommand('desktop.stream', next);
+    }
+  }
+
+  _pruneStaleRemoteTasks(now = this.nowFn()) {
+    for (const [cid, task] of this.remoteTasks.entries()) {
+      if (now - task.lastUpdateAt > REMOTE_TASK_ZOMBIE_TTL_MS) {
+        this.remoteTasks.delete(cid);
+      }
+    }
+  }
+
+  trackRemoteTask(conversationId, { title = '' } = {}) {
+    const cid = typeof conversationId === 'string' ? conversationId.trim() : '';
+    if (!cid) return null;
+    const now = this.nowFn();
+    this._pruneStaleRemoteTasks(now);
+
+    const cleanTitle = typeof title === 'string' ? title.trim().slice(0, 120) : '';
+    const existing = this.remoteTasks.get(cid);
+    if (existing) {
+      const next = {
+        state: existing.state === 'running' ? 'running' : 'dispatched',
+        title: cleanTitle || existing.title,
+        dispatchedAt: now,
+        lastUpdateAt: now,
+        stopping: false,
+      };
+      this.remoteTasks.set(cid, next);
+      return { ...next };
+    }
+
+    const entry = {
+      state: 'dispatched',
+      title: cleanTitle,
+      dispatchedAt: now,
+      lastUpdateAt: now,
+      stopping: false,
+    };
+    this.remoteTasks.set(cid, entry);
+    return { ...entry };
+  }
+
+  markRemoteTaskStopping(conversationId) {
+    const cid = typeof conversationId === 'string' ? conversationId.trim() : '';
+    if (!cid) return false;
+    const task = this.remoteTasks.get(cid);
+    if (!task) return false;
+    task.stopping = true;
+    task.lastUpdateAt = this.nowFn();
+    return true;
+  }
+
+  getActiveRemoteTasksCount() {
+    this._pruneStaleRemoteTasks();
+    return this.remoteTasks.size;
+  }
+
+  getPendingNotifications(sinceSeq = 0) {
+    this._pruneStaleRemoteTasks();
+    const floor = Number.isFinite(Number(sinceSeq)) ? Number(sinceSeq) : 0;
+    return {
+      latestSeq: this.notificationSeq,
+      activeRemoteTasksCount: this.remoteTasks.size,
+      events: this.recentNotifications.filter((evt) => evt.seq > floor),
+    };
+  }
+
+  _advanceRemoteTask(conversationId, rawRunState, { title = '', summary = '', updateTime = '' } = {}) {
+    const task = this.remoteTasks.get(conversationId);
+    if (!task) return;
+    const state = String(rawRunState || '').trim().toUpperCase();
+    const now = this.nowFn();
+
+    if (state === 'RUN_STATE_RUNNING' || state === 'RUNNING' || state === 'IN_PROGRESS') {
+      if (!task.stopping) {
+        task.state = 'running';
+        task.lastUpdateAt = now;
+        if (typeof title === 'string' && title.trim()) {
+          task.title = title.trim().slice(0, 120);
+        }
+      }
+      return;
+    }
+
+    if (state === 'RUN_STATE_IDLE' || state === 'IDLE' || state === 'DONE' || state === 'COMPLETED') {
+      if (task.stopping) {
+        this.remoteTasks.delete(conversationId);
+        return;
+      }
+
+      const parsedUpdate = updateTime ? Date.parse(updateTime) : NaN;
+      const updateFresh = !updateTime || Number.isNaN(parsedUpdate) || parsedUpdate >= task.dispatchedAt - 1000;
+      const fastCompleted = now - task.dispatchedAt >= FAST_COMPLETE_MIN_AGE_MS && updateFresh;
+
+      if (task.state === 'running' || fastCompleted) {
+        const convTitle = typeof title === 'string' ? title.trim() : '';
+        const convSummary = typeof summary === 'string' ? summary.trim() : '';
+        const event = {
+          id: crypto.randomUUID(),
+          seq: ++this.notificationSeq,
+          conversationId,
+          title: convTitle || task.title || '任务',
+          summary: convSummary || '桌面端已完成处理',
+          status: 'completed',
+          completedAt: now,
+        };
+        this.recentNotifications.push(event);
+        if (this.recentNotifications.length > MAX_RECENT_NOTIFICATIONS) {
+          this.recentNotifications = this.recentNotifications.slice(-MAX_RECENT_NOTIFICATIONS);
+        }
+        this.remoteTasks.delete(conversationId);
+        this.broadcastEvent('task.completed', event);
+      }
     }
   }
 

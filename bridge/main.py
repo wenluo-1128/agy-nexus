@@ -19,6 +19,7 @@ from agy_bridge.antigravity_api import (
     ProjectRegistry,
 )
 from agy_bridge.config import BridgeConfig, SingleInstanceLock, load_config
+from agy_bridge.conversation_stopper import ConversationStopper
 from agy_bridge.desktop_control import DesktopController
 from agy_bridge.fleet_orchestrator import FleetOrchestrator
 from agy_bridge.quota import QuotaService
@@ -28,7 +29,9 @@ from agy_bridge.runner import (
     sanitize_url_for_log,
     validate_relay_ws_url,
 )
+from agy_bridge.thought_translator import AsyncThoughtTranslator
 from agy_bridge.transcript_reader import ThoughtTranslationCache, TranscriptReader
+from agy_bridge.voice_stt import VoiceSttService
 from agy_bridge.workspace_files import WorkspaceFilesService
 
 
@@ -61,6 +64,16 @@ def build_runner(cfg: BridgeConfig) -> BridgeRunner:
     files_service = WorkspaceFilesService(project_registry, brain_dir)
     desktop_controller = DesktopController()
     quota_service = QuotaService()
+    thought_zh_cache_db = cfg.app_data_dir / "sidecar_data" / "agy-nexus" / "thought-zh-cache.db"
+    thought_translator = AsyncThoughtTranslator(
+        cache_db_path=thought_zh_cache_db,
+        plugin_cache=thought_cache,
+    )
+    conversation_stopper = ConversationStopper(
+        conv_client=conv_client,
+        agent_api=agent_api,
+    )
+    voice_stt = VoiceSttService()
 
     dispatcher = BridgeDispatcher(
         conv_client=conv_client,
@@ -72,6 +85,9 @@ def build_runner(cfg: BridgeConfig) -> BridgeRunner:
         desktop_controller=desktop_controller,
         quota_service=quota_service,
         hostname=cfg.hostname,
+        thought_translator=thought_translator,
+        conversation_stopper=conversation_stopper,
+        voice_stt=voice_stt,
     )
     return BridgeRunner(cfg, dispatcher)
 

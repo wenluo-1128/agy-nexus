@@ -1,5 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
+
+const COMPRESSIBLE_EXTS = new Set(['.html', '.js', '.mjs', '.css', '.svg', '.json', '.webmanifest']);
+const MIN_GZIP_BYTES = 1024;
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -137,9 +141,20 @@ export function createStaticHandler(publicDir, { secureCookie = true } = {}) {
       return false;
     }
 
+    const acceptsGzip =
+      typeof req.headers?.['accept-encoding'] === 'string' &&
+      /\bgzip\b/i.test(req.headers['accept-encoding']);
+    let responseBody = data;
+    const compressHeaders = {};
+    if (acceptsGzip && COMPRESSIBLE_EXTS.has(ext) && data.length >= MIN_GZIP_BYTES) {
+      responseBody = zlib.gzipSync(data);
+      compressHeaders['Content-Encoding'] = 'gzip';
+      compressHeaders['Vary'] = 'Accept-Encoding';
+    }
+
     const headers = {
       'Content-Type': mime,
-      'Content-Length': data.length,
+      'Content-Length': responseBody.length,
       'Cache-Control': cacheControl,
       'X-Content-Type-Options': 'nosniff',
       'X-Frame-Options': 'DENY',
@@ -147,6 +162,7 @@ export function createStaticHandler(publicDir, { secureCookie = true } = {}) {
       'Cross-Origin-Opener-Policy': 'same-origin',
       'Cross-Origin-Resource-Policy': 'same-origin',
       'Permissions-Policy': 'camera=(), geolocation=(), payment=(), usb=(), microphone=(self)',
+      ...compressHeaders,
     };
     if (secureCookie) {
       headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains';
@@ -160,7 +176,7 @@ export function createStaticHandler(publicDir, { secureCookie = true } = {}) {
     }
 
     res.writeHead(200, headers);
-    res.end(req.method === 'HEAD' ? undefined : data);
+    res.end(req.method === 'HEAD' ? undefined : responseBody);
     return true;
   };
 }

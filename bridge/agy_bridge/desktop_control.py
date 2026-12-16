@@ -560,8 +560,18 @@ class DesktopController:
         else:
             out_w, out_h = screen_w, screen_h
 
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
+        save_kwargs: dict[str, Any] = {
+            "format": "JPEG",
+            "quality": jpeg_quality,
+            "optimize": True,
+        }
+        if jpeg_quality >= 75:
+            save_kwargs["subsampling"] = 0
+        img.save(buf, **save_kwargs)
         b64 = base64.b64encode(buf.getvalue()).decode("ascii")
 
         return {
@@ -636,7 +646,10 @@ class DesktopController:
             self._input.click("right", 1)
         elif action == "scroll":
             if params.get("x") is not None and params.get("y") is not None:
-                self._move_if_coords({"x": params["x"], "y": params["y"]})
+                move_params: dict[str, Any] = {"x": params["x"], "y": params["y"]}
+                if params.get("screenId") is not None:
+                    move_params["screenId"] = params["screenId"]
+                self._move_if_coords(move_params)
             raw_dx = _require_finite_float(params.get("dx"), "dx") if params.get("dx") is not None else 0.0
             raw_dy = _require_finite_float(params.get("dy"), "dy") if params.get("dy") is not None else 0.0
             dx = max(-MAX_SCROLL_DELTA, min(MAX_SCROLL_DELTA, int(round(raw_dx))))

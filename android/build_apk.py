@@ -24,8 +24,8 @@ from PIL import Image, ImageDraw
 
 APP_NAME = "AGY"
 PACKAGE_NAME = "io.agynexus.app"
-VERSION_CODE = "4"
-VERSION_NAME = "1.3.0"
+VERSION_CODE = "6"
+VERSION_NAME = "1.4.1"
 MIN_SDK = "26"
 TARGET_SDK = "35"
 BUILD_TOOLS_VERSION = "35.0.1"

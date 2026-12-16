@@ -36,14 +36,14 @@ test('RelayHub routes RPC calls to connected bridge and resolves responses', asy
   bridgeWs.receive({
     type: 'bridge.hello',
     bridgeId: 'win-1',
-    hostname: 'ADMIN-PC',
+    hostname: 'DEMO-PC',
     platform: 'win32',
     lsConnected: true,
     capabilities: ['conversations', 'desktop_view'],
   });
 
   assert.equal(hub.isBridgeOnline(), true);
-  assert.equal(hub.getBridgeInfo().hostname, 'ADMIN-PC');
+  assert.equal(hub.getBridgeInfo().hostname, 'DEMO-PC');
 
   const rpcPromise = hub.callBridge('projects.list', { limit: 10 });
   const reqMsg = bridgeWs.sent.find((m) => m.type === 'rpc.req');
@@ -67,7 +67,7 @@ test('RelayHub broadcasts bridge events and manages on-demand desktop stream sub
 
   const bridgeWs = new FakeSocket();
   hub.attachBridge(bridgeWs);
-  bridgeWs.receive({ type: 'bridge.hello', hostname: 'ADMIN-PC', lsConnected: true });
+  bridgeWs.receive({ type: 'bridge.hello', hostname: 'DEMO-PC', lsConnected: true });
 
   const client1 = new FakeSocket();
   const client2 = new FakeSocket();
@@ -249,5 +249,323 @@ test('RelayHub whitelists bridge.status fields, enforces pendingRpc cap, and swe
 
   assert.deepEqual(closedEvents.sort(), [['ws1', 4003], ['ws2', 4003]]);
   assert.equal(hub.clients.size, 0);
+  hub.closeAll();
+});
+
+test('RelayHub.unlockDesktopAsync aborts lease and disarms bridge if session is revoked mid-flight', async () => {
+  const { RelayHub } = await loadHub();
+  let currentEpoch = 1;
+  const revoked = new Set();
+  const hub = new RelayHub({
+    rpcTimeoutMs: 500,
+    isSessionValid: (meta) => {
+      if (!meta) return false;
+      if (meta.epoch !== null && meta.epoch !== currentEpoch) return false;
+      if (meta.jti && revoked.has(meta.jti)) return false;
+      return true;
+    },
+  });
+
+  const bridgeWs = new FakeSocket();
+  hub.attachBridge(bridgeWs);
+  bridgeWs.receive({ type: 'bridge.hello', hostname: 'WIN', lsConnected: true });
+
+  let armReqId = null;
+  const origSend = bridgeWs.send.bind(bridgeWs);
+  bridgeWs.send = (data) => {
+    origSend(data);
+    const parsed = JSON.parse(String(data));
+    if (parsed.type === 'rpc.req' && parsed.method === 'desktop.arm' && parsed.params?.armed === true) {
+      armReqId = parsed.id;
+    }
+  };
+
+  const unlockPromise = hub.unlockDesktopAsync('jti-race', 600, { epoch: 1 });
+  assert.ok(armReqId);
+
+  currentEpoch = 2;
+  bridgeWs.receive({ type: 'rpc.res', id: armReqId, ok: true, result: { armed: true } });
+
+  await assert.rejects(() => unlockPromise, (err) => err.code === 'UNAUTHORIZED');
+  assert.equal(hub.getDesktopLockState('jti-race').unlocked, false);
+  const disarmMsg = bridgeWs.sent.find((m) => m.method === 'desktop.arm' && m.params?.armed === false);
+  assert.ok(disarmMsg, 'Bridge must be disarmed if session was revoked during unlock');
+  hub.closeAll();
+});
+
+test('RelayHub.unlockDesktopAsync aborts if owner disconnects last WS tab mid-flight', async () => {
+  const { RelayHub } = await loadHub();
+  const hub = new RelayHub({ rpcTimeoutMs: 500 });
+
+  const bridgeWs = new FakeSocket();
+  hub.attachBridge(bridgeWs);
+  bridgeWs.receive({ type: 'bridge.hello', hostname: 'WIN', lsConnected: true });
+
+  const ownerWs = new FakeSocket();
+  hub.attachClient(ownerWs, { jti: 'jti-tab', exp: Math.floor(Date.now() / 1000) + 3600, epoch: 1 });
+
+  let armReqId = null;
+  const origSend = bridgeWs.send.bind(bridgeWs);
+  bridgeWs.send = (data) => {
+    origSend(data);
+    const parsed = JSON.parse(String(data));
+    if (parsed.type === 'rpc.req' && parsed.method === 'desktop.arm' && parsed.params?.armed === true) {
+      armReqId = parsed.id;
+    }
+  };
+
+  const unlockPromise = hub.unlockDesktopAsync('jti-tab', 600, { epoch: 1 });
+  assert.ok(armReqId);
+
+  // User closes the only browser tab before bridge responds
+  ownerWs.close(1000, 'tab closed');
+  bridgeWs.receive({ type: 'rpc.res', id: armReqId, ok: true, result: { armed: true } });
+
+  await assert.rejects(() => unlockPromise, (err) => err.code === 'DESKTOP_LOCKED');
+  assert.equal(hub.getDesktopLockState('jti-tab').unlocked, false);
+  const disarmMsg = bridgeWs.sent.find((m) => m.method === 'desktop.arm' && m.params?.armed === false);
+  assert.ok(disarmMsg, 'Bridge must be disarmed if owner WS disconnected mid-flight');
+  hub.closeAll();
+});
+
+test('RelayHub.sweepClients pings bridgeWs and evicts half-open bridge connections after missed pong', async () => {
+  const { RelayHub } = await loadHub();
+  let clock = 5_000_000;
+  const hub = new RelayHub({ nowFn: () => clock, clientSweepIntervalMs: 60_000 });
+
+  const bridgeWs = new FakeSocket();
+  bridgeWs.pingCount = 0;
+  bridgeWs.terminated = false;
+  bridgeWs.ping = () => {
+    bridgeWs.pingCount += 1;
+  };
+  bridgeWs.terminate = () => {
+    bridgeWs.terminated = true;
+    bridgeWs.readyState = 3;
+  };
+
+  hub.attachBridge(bridgeWs);
+  bridgeWs.receive({ type: 'bridge.hello', hostname: 'WIN', lsConnected: true });
+  hub.unlockDesktop('jti-hb', 600);
+  assert.equal(hub.isBridgeOnline(), true);
+
+  // First sweep sends ping; bridge responds with pong -> stays online
+  hub.sweepClients();
+  assert.equal(bridgeWs.pingCount, 1);
+  assert.equal(hub.isBridgeOnline(), true);
+  clock += 30_000;
+  bridgeWs.emit('pong');
+  assert.equal(hub.getBridgeInfo().lastSeenAt, clock);
+
+  // Second sweep sends ping; bridge drops silently (no pong) -> third sweep evicts & auto-locks
+  hub.sweepClients();
+  assert.equal(bridgeWs.pingCount, 2);
+  assert.equal(hub.isBridgeOnline(), true);
+
+  clock += 30_000;
+  hub.sweepClients();
+  assert.equal(bridgeWs.terminated, true);
+  assert.equal(hub.isBridgeOnline(), false);
+  assert.equal(hub.getDesktopLockState('jti-hb').unlocked, false);
+  hub.closeAll();
+});
+
+test('RelayHub tracks remote tasks, emits task.completed notifications, suppresses stopped tasks, and caps history at 30', async () => {
+  const { RelayHub } = await loadHub();
+  let clock = 10_000_000;
+  const hub = new RelayHub({ nowFn: () => clock, clientSweepIntervalMs: 60_000 });
+
+  const bridgeWs = new FakeSocket();
+  hub.attachBridge(bridgeWs);
+  bridgeWs.receive({ type: 'bridge.hello', hostname: 'WIN', lsConnected: true });
+
+  const clientWs = new FakeSocket();
+  hub.attachClient(clientWs, { jti: 'jti-notif', exp: Math.floor((clock + 3600_000) / 1000), epoch: 1 });
+  assert.equal(clientWs.sent[0].type, 'hello');
+  assert.equal(clientWs.sent[0].latestNotificationSeq, 0);
+  assert.equal(clientWs.sent[0].activeRemoteTasksCount, 0);
+
+  // 1. Standard flow: dispatched -> running -> idle emits task.completed
+  hub.trackRemoteTask('conv-1', { title: '修复登录' });
+  assert.equal(hub.getActiveRemoteTasksCount(), 1);
+
+  bridgeWs.receive({
+    type: 'event',
+    event: 'conversations.updated',
+    data: {
+      conversations: [{ id: 'conv-1', title: '修复登录问题', runState: 'RUN_STATE_RUNNING' }],
+    },
+  });
+  assert.equal(hub.remoteTasks.get('conv-1')?.state, 'running');
+
+  clock += 500;
+  bridgeWs.receive({
+    type: 'event',
+    event: 'conversations.updated',
+    data: {
+      conversations: [{ id: 'conv-1', title: '修复登录问题', summary: '已完成修复并验证', runState: 'RUN_STATE_IDLE' }],
+    },
+  });
+
+  assert.equal(hub.getActiveRemoteTasksCount(), 0);
+  const completedEvt = clientWs.sent.find((m) => m.type === 'event' && m.event === 'task.completed');
+  assert.ok(completedEvt);
+  assert.equal(completedEvt.data.seq, 1);
+  assert.equal(completedEvt.data.conversationId, 'conv-1');
+  assert.equal(completedEvt.data.title, '修复登录问题');
+  assert.equal(completedEvt.data.summary, '已完成修复并验证');
+  assert.equal(completedEvt.data.status, 'completed');
+
+  // 2. Fast completion (>= 1500ms without intermediate RUNNING) still emits via transcript.delta or conversations.updated
+  hub.trackRemoteTask('conv-fast', { title: '快速任务' });
+  clock += 1600;
+  bridgeWs.receive({
+    type: 'event',
+    event: 'transcript.delta',
+    data: { conversationId: 'conv-fast', runState: 'RUN_STATE_IDLE', steps: [] },
+  });
+  assert.equal(hub.getActiveRemoteTasksCount(), 0);
+  const pendingAfterFast = hub.getPendingNotifications(1);
+  assert.equal(pendingAfterFast.latestSeq, 2);
+  assert.equal(pendingAfterFast.events.length, 1);
+  assert.equal(pendingAfterFast.events[0].conversationId, 'conv-fast');
+
+  // 3. Manually stopped task must NOT emit task.completed
+  clientWs.sent.length = 0;
+  hub.trackRemoteTask('conv-stop', { title: '停止的任务' });
+  bridgeWs.receive({
+    type: 'event',
+    event: 'transcript.delta',
+    data: { conversationId: 'conv-stop', runState: 'RUN_STATE_RUNNING', steps: [] },
+  });
+  hub.markRemoteTaskStopping('conv-stop');
+  bridgeWs.receive({
+    type: 'event',
+    event: 'conversations.updated',
+    data: {
+      conversations: [{ id: 'conv-stop', title: '停止的任务', runState: 'RUN_STATE_IDLE' }],
+    },
+  });
+  assert.equal(hub.getActiveRemoteTasksCount(), 0);
+  assert.equal(clientWs.sent.some((m) => m.event === 'task.completed'), false);
+
+  // 4. Running task receiving follow-up message resets stopping=false and stays tracked
+  hub.trackRemoteTask('conv-followup', { title: '持续会话' });
+  bridgeWs.receive({
+    type: 'event',
+    event: 'transcript.delta',
+    data: { conversationId: 'conv-followup', runState: 'RUN_STATE_RUNNING', steps: [] },
+  });
+  hub.markRemoteTaskStopping('conv-followup');
+  hub.trackRemoteTask('conv-followup', { title: '持续会话' });
+  assert.equal(hub.remoteTasks.get('conv-followup')?.stopping, false);
+
+  // 5. Zombie cleanup (> 2 hours inactive)
+  clock += 2 * 60 * 60 * 1000 + 1000;
+  hub.trackRemoteTask('conv-fresh', { title: '新任务' });
+  assert.equal(hub.remoteTasks.has('conv-followup'), false);
+  assert.equal(hub.remoteTasks.has('conv-fresh'), true);
+
+  // 6. Cap recentNotifications at 30 entries
+  for (let i = 0; i < 35; i += 1) {
+    const cid = `conv-cap-${i}`;
+    hub.trackRemoteTask(cid, { title: `任务-${i}` });
+    clock += 1600;
+    bridgeWs.receive({
+      type: 'event',
+      event: 'conversations.updated',
+      data: {
+        conversations: [{ id: cid, title: `任务-${i}`, runState: 'RUN_STATE_IDLE' }],
+      },
+    });
+  }
+  const allNotifs = hub.getPendingNotifications(0);
+  assert.equal(allNotifs.events.length, 30);
+  assert.equal(allNotifs.latestSeq, 37);
+
+  hub.closeAll();
+});
+
+test('RelayHub tolerates up to 2 missed client pings for mobile backgrounding while strictly closing expired sessions and stale bridge', async () => {
+  const { RelayHub } = await loadHub();
+  let clock = 20_000_000;
+  const hub = new RelayHub({ nowFn: () => clock, clientSweepIntervalMs: 60_000 });
+
+  const clientWs = new FakeSocket();
+  clientWs.pingCount = 0;
+  clientWs.terminated = false;
+  clientWs.ping = () => { clientWs.pingCount += 1; };
+  clientWs.terminate = () => {
+    clientWs.terminated = true;
+    clientWs.readyState = 3;
+  };
+
+  const expClient = new FakeSocket();
+  const expClosed = [];
+  expClient.ping = () => {};
+  expClient.on('close', (code) => expClosed.push(code));
+
+  hub.attachClient(clientWs, { jti: 'jti-mobile', exp: Math.floor((clock + 3600_000) / 1000), epoch: 1 });
+  hub.attachClient(expClient, { jti: 'jti-exp-now', exp: Math.floor((clock + 10_000) / 1000), epoch: 1 });
+
+  // Sweep 1: sends ping, sets alive=false
+  hub.sweepClients();
+  assert.equal(clientWs.pingCount, 1);
+  assert.equal(clientWs.terminated, false);
+
+  // Sweep 2 (missedPings -> 1): stays connected, sends ping
+  clock += 20_000; // expClient now expired!
+  hub.sweepClients();
+  assert.deepEqual(expClosed, [4003]);
+  assert.equal(clientWs.terminated, false);
+  assert.equal(clientWs.pingCount, 2);
+
+  // Sweep 3 (missedPings -> 2): still stays connected, sends ping
+  hub.sweepClients();
+  assert.equal(clientWs.terminated, false);
+  assert.equal(clientWs.pingCount, 3);
+
+  // Client wakes up and sends pong -> resets missedPings
+  clientWs.emit('pong');
+  hub.sweepClients();
+  assert.equal(clientWs.terminated, false);
+
+  // Now miss 3 sweeps without pong -> terminated on 3rd missed sweep
+  hub.sweepClients(); // missedPings=1
+  assert.equal(clientWs.terminated, false);
+  hub.sweepClients(); // missedPings=2
+  assert.equal(clientWs.terminated, false);
+  hub.sweepClients(); // missedPings=3 -> evicted
+  assert.equal(clientWs.terminated, true);
+  assert.equal(hub.clients.size, 0);
+
+  hub.closeAll();
+});
+
+test('RelayHub permits 2560p q95 desktop.subscribe streams and defaults to 1600p q84', async () => {
+  const { RelayHub } = await loadHub();
+  const hub = new RelayHub({ nowFn: () => 50_000_000 });
+  assert.equal(hub.lastDesktopConfig.maxWidth, 1600);
+  assert.equal(hub.lastDesktopConfig.quality, 84);
+
+  const bridgeWs = new FakeSocket();
+  hub.attachBridge(bridgeWs);
+  bridgeWs.receive({ type: 'bridge.hello', hostname: 'WIN', lsConnected: true });
+
+  const clientWs = new FakeSocket();
+  hub.attachClient(clientWs, { jti: 'j-hd', exp: 99_999_999, epoch: 1 });
+  clientWs.receive({
+    type: 'desktop.subscribe',
+    enabled: true,
+    fps: 2,
+    quality: 95,
+    maxWidth: 2560,
+    screenId: '0',
+  });
+
+  const cmd = bridgeWs.sent.find((m) => m.method === 'desktop.stream' && m.params?.enabled === true);
+  assert.ok(cmd);
+  assert.equal(cmd.params.maxWidth, 2560);
+  assert.equal(cmd.params.quality, 95);
   hub.closeAll();
 });

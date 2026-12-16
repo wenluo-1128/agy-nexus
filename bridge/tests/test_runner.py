@@ -253,6 +253,25 @@ class RunnerAndConfigTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(r_create["ok"])
             self.assertEqual(conv_client.last_create["prompt"], [{"text": "/swarm refactor api"}])
 
+            # 2b. conversations.create preserves attachments (e.g. screenshot/files)
+            r_create_att = await dispatcher.handle_rpc(
+                "req-2b",
+                "conversations.create",
+                {
+                    "projectId": "p-1",
+                    "prompt": "check this screenshot",
+                    "mode": "swarm",
+                    "attachments": [
+                        {"name": "shot.jpg", "path": "c:/ws/.agy-nexus-uploads/shot.jpg"}
+                    ],
+                },
+            )
+            self.assertTrue(r_create_att["ok"])
+            created_text = conv_client.last_create["prompt"][0]["text"]
+            self.assertTrue(created_text.startswith("/swarm check this screenshot"))
+            self.assertIn("[已附加工作区文件]", created_text)
+            self.assertIn("- shot.jpg: c:/ws/.agy-nexus-uploads/shot.jpg", created_text)
+
             # 3. watch.set updates watched list
             r_watch = await dispatcher.handle_rpc(
                 "req-3",
@@ -311,7 +330,7 @@ class RunnerAndConfigTests(unittest.IsolatedAsyncioTestCase):
                     top = node.module.split(".")[0]
                     self.assertNotIn(top, forbidden, f"Forbidden import {top} in {py_file}")
 
-    def test_protocol_all_19_rpc_methods_registered_and_main_wires_cleanly(self) -> None:
+    async def test_protocol_all_19_rpc_methods_registered_and_main_wires_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cfg = BridgeConfig(
@@ -339,6 +358,8 @@ class RunnerAndConfigTests(unittest.IsolatedAsyncioTestCase):
                 "conversations.send",
                 "conversations.update",
                 "conversations.delete",
+                "conversations.stop",
+                "thoughts.translate",
                 "fleet.launch",
                 "fleet.broadcast",
                 "fleet.synthesize",
@@ -350,8 +371,27 @@ class RunnerAndConfigTests(unittest.IsolatedAsyncioTestCase):
                 "desktop.arm",
                 "watch.set",
                 "desktop.stream",
+                "voice.transcribe",
             }
             self.assertEqual(set(runner.dispatcher._handlers.keys()), expected_methods)
+
+            res = await runner.dispatcher.handle_rpc(
+                "hd-1",
+                "desktop.stream",
+                {"enabled": False, "maxWidth": 2560, "quality": 95, "fps": 2.0},
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(runner.dispatcher.desktop_stream_state.max_width, 2560)
+            self.assertEqual(runner.dispatcher.desktop_stream_state.quality, 95)
+
+            res_default = await runner.dispatcher.handle_rpc(
+                "hd-2",
+                "desktop.stream",
+                {"enabled": False},
+            )
+            self.assertTrue(res_default["ok"])
+            self.assertEqual(runner.dispatcher.desktop_stream_state.max_width, 1600)
+            self.assertEqual(runner.dispatcher.desktop_stream_state.quality, 84)
 
     async def test_runner_enforces_wss_sanitizes_log_url_disarms_on_reset_and_caps_concurrency(self) -> None:
         from agy_bridge.runner import sanitize_url_for_log, validate_relay_ws_url
@@ -570,6 +610,216 @@ class RunnerAndConfigTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(delta_evt["data"]["conversationId"], "c-1")
             self.assertEqual(delta_evt["data"]["steps"][0]["content"], "Live streamed reply!")
+
+    async def test_v14_pagination_async_thought_translation_and_stop_rpc(self) -> None:
+        from agy_bridge.conversation_stopper import ConversationStopper
+        from agy_bridge.thought_translator import AsyncThoughtTranslator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj_dir = root / "projects"
+            proj_dir.mkdir()
+            brain_dir = root / "brain"
+            log_dir = brain_dir / "c-1" / ".system_generated" / "logs"
+            log_dir.mkdir(parents=True)
+            lines = [
+                json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "hi"}),
+                json.dumps(
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "content": "step1",
+                        "thinking": "Analyzing existing module layout carefully.",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "step_index": 2,
+                        "type": "PLANNER_RESPONSE",
+                        "content": "step2",
+                        "thinking": "让我直接用中文思考下一步。",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "step_index": 3,
+                        "type": "PLANNER_RESPONSE",
+                        "content": "step3",
+                        "thinking": "Executing final verification tests now.",
+                    }
+                ),
+            ]
+            (log_dir / "transcript_full.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            conv_client = _FakeConvClient()
+            agent_api = _FakeAgentApi()
+            registry = ProjectRegistry(proj_dir)
+            reader = TranscriptReader(brain_dir=brain_dir)
+            files_svc = WorkspaceFilesService(registry, brain_dir)
+            fleet = FleetOrchestrator(conv_client, agent_api, reader)
+            desktop = _FakeDesktop()
+
+            def fake_translate_http(
+                url: str,
+                method: str,
+                headers: dict[str, str],
+                data: bytes | None,
+                timeout: float,
+                bypass_proxy: bool,
+            ) -> tuple[int, str]:
+                return 200, json.dumps([["正在执行最终验证测试。"]])
+
+            translator = AsyncThoughtTranslator(
+                cache_db_path=root / "thought-zh.db",
+                http_fn=fake_translate_http,
+                env={},
+            )
+
+            class _NoWindowDriver:
+                def find_antigravity_window(self):
+                    return None
+
+            stopper = ConversationStopper(
+                conv_client=conv_client,
+                agent_api=agent_api,
+                window_driver=_NoWindowDriver(),
+                sleep_fn=lambda _: asyncio.sleep(0),
+            )
+            dispatcher = BridgeDispatcher(
+                conv_client=conv_client,
+                agent_api=agent_api,
+                project_registry=registry,
+                transcript_reader=reader,
+                fleet_orchestrator=fleet,
+                files_service=files_svc,
+                desktop_controller=desktop,
+                quota_service=QuotaService(command_runner=lambda c, t: asyncio.sleep(0, result=(0, "", ""))),
+                hostname="V14-HOST",
+                thought_translator=translator,
+                conversation_stopper=stopper,
+            )
+
+            got_get_res = asyncio.Event()
+            got_zh_delta = asyncio.Event()
+            got_stop_res = asyncio.Event()
+            got_tr_res = asyncio.Event()
+            received: list[dict] = []
+
+            async def relay_handler(ws) -> None:
+                async for raw in ws:
+                    msg = json.loads(raw)
+                    received.append(msg)
+                    if msg.get("type") == "bridge.hello":
+                        # 1. Paginated conversations.get (limit=2 -> steps 2 & 3)
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "rpc.req",
+                                    "id": "g1",
+                                    "method": "conversations.get",
+                                    "params": {"conversationId": "c-1", "limit": 2},
+                                }
+                            )
+                        )
+                    elif msg.get("type") == "rpc.res" and msg.get("id") == "g1":
+                        got_get_res.set()
+                    elif msg.get("type") == "event" and msg.get("event") == "transcript.delta":
+                        steps = msg.get("data", {}).get("steps", [])
+                        if any(s.get("stepIndex") == 3 and s.get("thinkingZh") for s in steps):
+                            got_zh_delta.set()
+                            # 2. thoughts.translate force=True on step 1
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "type": "rpc.req",
+                                        "id": "t1",
+                                        "method": "thoughts.translate",
+                                        "params": {"conversationId": "c-1", "stepIndexes": [1], "force": True},
+                                    }
+                                )
+                            )
+                    elif msg.get("type") == "rpc.res" and msg.get("id") == "t1":
+                        got_tr_res.set()
+                        # 3. conversations.stop
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "rpc.req",
+                                    "id": "s1",
+                                    "method": "conversations.stop",
+                                    "params": {"conversationId": "c-1"},
+                                }
+                            )
+                        )
+                    elif msg.get("type") == "rpc.res" and msg.get("id") == "s1":
+                        got_stop_res.set()
+
+            try:
+                async with websockets.serve(relay_handler, "127.0.0.1", 0) as server:
+                    port = server.sockets[0].getsockname()[1]
+                    cfg = BridgeConfig(
+                        relay_ws_url=f"ws://127.0.0.1:{port}/ws/bridge",
+                        bridge_token="tok-v14",
+                        bridge_id="win-v14",
+                        hostname="V14-HOST",
+                        ls_address="localhost:16305",
+                        csrf_token="csrf-1",
+                        agentapi_exe="agentapi",
+                        app_data_dir=root,
+                        projects_dir=proj_dir,
+                        thought_cache_db=root / "cache.db",
+                        pid_file=root / "bridge.pid",
+                        config_path=root / "bridge-config.json",
+                    )
+                    runner = BridgeRunner(
+                        cfg,
+                        dispatcher,
+                        heartbeat_sec=10.0,
+                        conversations_poll_sec=10.0,
+                        transcript_poll_sec=0.2,
+                    )
+                    runner_task = asyncio.create_task(runner.run_forever())
+                    try:
+                        await asyncio.wait_for(got_get_res.wait(), timeout=5.0)
+                        await asyncio.wait_for(got_zh_delta.wait(), timeout=5.0)
+                        await asyncio.wait_for(got_tr_res.wait(), timeout=5.0)
+                        await asyncio.wait_for(got_stop_res.wait(), timeout=5.0)
+                    finally:
+                        runner.stop()
+                        await asyncio.wait_for(runner_task, timeout=5.0)
+            finally:
+                translator.close()
+
+            get_res = next(m for m in received if m.get("type") == "rpc.res" and m.get("id") == "g1")["result"]
+            self.assertEqual([s["stepIndex"] for s in get_res["steps"]], [2, 3])
+            self.assertEqual(get_res["totalSteps"], 4)
+            self.assertTrue(get_res["hasMore"])
+            self.assertEqual(get_res["oldestStepIndex"], 2)
+            # Step 2 is already Chinese -> thinkingZh == thinking, thinkingTranslating == False
+            self.assertEqual(get_res["steps"][0]["thinkingZh"], "让我直接用中文思考下一步。")
+            self.assertFalse(get_res["steps"][0]["thinkingTranslating"])
+            # Step 3 is English -> non-blocking return with thinkingTranslating == True
+            self.assertIsNone(get_res["steps"][1]["thinkingZh"])
+            self.assertTrue(get_res["steps"][1]["thinkingTranslating"])
+
+            # Async push delta arrived
+            zh_delta = next(
+                m
+                for m in received
+                if m.get("type") == "event"
+                and m.get("event") == "transcript.delta"
+                and any(s.get("stepIndex") == 3 for s in m.get("data", {}).get("steps", []))
+            )
+            self.assertEqual(zh_delta["data"]["steps"][0]["thinkingZh"], "正在执行最终验证测试。")
+            self.assertFalse(zh_delta["data"]["steps"][0]["thinkingTranslating"])
+            self.assertFalse(zh_delta["data"]["steps"][0]["thinkingTranslateError"])
+
+            tr_res = next(m for m in received if m.get("type") == "rpc.res" and m.get("id") == "t1")["result"]
+            self.assertEqual(tr_res, {"ok": True, "queued": 1})
+
+            stop_res = next(m for m in received if m.get("type") == "rpc.res" and m.get("id") == "s1")["result"]
+            self.assertEqual(stop_res["method"], "interrupt_message")
+            self.assertTrue(stop_res["interruptQueued"])
 
 
 if __name__ == "__main__":

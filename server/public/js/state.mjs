@@ -128,6 +128,90 @@ export function isRunningState(runState) {
   return s === 'RUN_STATE_RUNNING' || s === 'RUNNING' || s === 'IN_PROGRESS';
 }
 
+export function isCancellingState(runState) {
+  const s = String(runState || '').toUpperCase();
+  return s === 'RUN_STATE_CANCELLING' || s === 'CANCELLING';
+}
+
+const HAN_CHAR_RE = /[\u4e00-\u9fff]/g;
+const NON_ASCII_RE = /[^\x00-\x7f]/g;
+
+/**
+ * Returns true if text already contains enough Chinese characters to skip translation.
+ */
+export function isLikelyChinese(text) {
+  const clean = String(text || '').replace(/\s+/g, '');
+  if (!clean) return false;
+  const hanMatches = clean.match(HAN_CHAR_RE);
+  const hanCount = hanMatches ? hanMatches.length : 0;
+  if (hanCount === 0) return false;
+  if (hanCount >= 6 && hanCount / clean.length >= 0.15) return true;
+  const nonAsciiMatches = clean.match(NON_ASCII_RE);
+  const nonAsciiCount = nonAsciiMatches ? nonAsciiMatches.length : 0;
+  return hanCount >= 2 && nonAsciiCount > 0 && hanCount / nonAsciiCount >= 0.6 && hanCount / clean.length >= 0.3;
+}
+
+/**
+ * Deduplicates and merges paginated steps in ascending stepIndex order.
+ */
+export function mergePaginatedSteps(olderSteps, existingSteps) {
+  const map = new Map();
+  const applyStep = (step) => {
+    if (!step || step.stepIndex === undefined || step.stepIndex === null) return;
+    const prev = map.get(step.stepIndex);
+    if (!prev) {
+      map.set(step.stepIndex, { ...step });
+      return;
+    }
+    const merged = { ...prev, ...step };
+    if (!step.thinkingZh && prev.thinkingZh) {
+      merged.thinkingZh = prev.thinkingZh;
+    }
+    map.set(step.stepIndex, merged);
+  };
+  for (const s of olderSteps || []) applyStep(s);
+  for (const s of existingSteps || []) applyStep(s);
+  return Array.from(map.values()).sort((a, b) => (a.stepIndex ?? 0) - (b.stepIndex ?? 0));
+}
+
+/**
+ * Lightweight Map-backed LRU cache with bounded capacity.
+ */
+export function createLruCache(maxSize = 20) {
+  const cap = Math.max(1, Number(maxSize) || 20);
+  const map = new Map();
+  return {
+    get(key) {
+      if (!map.has(key)) return undefined;
+      const val = map.get(key);
+      map.delete(key);
+      map.set(key, val);
+      return val;
+    },
+    set(key, val) {
+      if (map.has(key)) map.delete(key);
+      map.set(key, val);
+      while (map.size > cap) {
+        const oldestKey = map.keys().next().value;
+        map.delete(oldestKey);
+      }
+      return val;
+    },
+    has(key) {
+      return map.has(key);
+    },
+    delete(key) {
+      return map.delete(key);
+    },
+    clear() {
+      map.clear();
+    },
+    size() {
+      return map.size;
+    },
+  };
+}
+
 export function isUserStep(step) {
   if (!step || typeof step !== 'object') return false;
   const srcUpper = String(step.source || '').toUpperCase();

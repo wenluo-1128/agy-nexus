@@ -18,7 +18,7 @@ test('FleetStore persists, lists, updates, and deletes fleet missions safely', a
       id: 'fleet-1',
       name: '全栈攻坚军团',
       goal: '重构鉴权并补测试',
-      projectId: 'proj-admin',
+      projectId: 'proj-demo',
       createdAt: '2026-12-15T11:00:00Z',
       agents: [
         { role: '架构师', title: '架构设计', model: 'gemini-4-neon-xhigh', conversationId: 'conv-1', status: 'running' },

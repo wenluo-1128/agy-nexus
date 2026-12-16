@@ -3,8 +3,10 @@ import { closeOverlay, hasOpenOverlay, showToast } from './components/modal.mjs'
 import { clear, createBrandMark, createIcon, el, triggerHaptic } from './dom.mjs';
 import {
   countRunningConversations,
+  createLruCache,
   createStore,
   isRunningState,
+  mergePaginatedSteps,
   pickPrimaryQuota,
 } from './state.mjs';
 import { createChatView, createConversationListPanel } from './views/chat.mjs';
@@ -60,18 +62,53 @@ function applyTheme(theme) {
   return clean;
 }
 
-function mergeSteps(existingSteps, incomingSteps) {
-  if (!Array.isArray(incomingSteps) || incomingSteps.length === 0) return existingSteps || [];
-  const map = new Map();
-  for (const s of existingSteps || []) {
-    if (s && s.stepIndex !== undefined) map.set(s.stepIndex, s);
-  }
-  for (const s of incomingSteps) {
-    if (s && s.stepIndex !== undefined) {
-      map.set(s.stepIndex, { ...(map.get(s.stepIndex) || {}), ...s });
+function makeCaptureFilename() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  return `desktop-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.jpg`;
+}
+
+function buildConvDetailRecord(detail, prev = null, mode = 'initial') {
+  const steps = Array.isArray(detail?.steps)
+    ? mergePaginatedSteps(prev?.steps || [], detail.steps)
+    : prev?.steps || [];
+  const oldestStepIndex = steps.length > 0 ? (steps[0].stepIndex ?? 0) : -1;
+  const lastStepIndex = steps.length > 0 ? (steps[steps.length - 1].stepIndex ?? -1) : -1;
+  const totalSteps = Number.isFinite(Number(detail?.totalSteps))
+    ? Math.max(steps.length, Number(detail.totalSteps))
+    : Math.max(steps.length, prev?.totalSteps || 0);
+
+  let hasMore = Boolean(prev?.hasMore);
+  if (mode === 'initial') {
+    hasMore = detail?.hasMore !== undefined ? Boolean(detail.hasMore) : oldestStepIndex > 0;
+  } else if (mode === 'older') {
+    if (Array.isArray(detail?.steps) && detail.steps.length === 0) {
+      hasMore = false;
+    } else {
+      hasMore = detail?.hasMore !== undefined ? Boolean(detail.hasMore) : oldestStepIndex > 0;
+    }
+  } else if (mode === 'tail') {
+    if (prev && prev.hasMore !== undefined) {
+      hasMore = Boolean(prev.hasMore);
+    } else if (detail?.hasMore !== undefined) {
+      hasMore = Boolean(detail.hasMore);
+    } else {
+      hasMore = oldestStepIndex > 0;
     }
   }
-  return Array.from(map.values()).sort((a, b) => (a.stepIndex ?? 0) - (b.stepIndex ?? 0));
+
+  return {
+    conversation: detail?.conversation || prev?.conversation || null,
+    steps,
+    subagents: Array.isArray(detail?.subagents) ? detail.subagents : (prev?.subagents || []),
+    artifacts: Array.isArray(detail?.artifacts) ? detail.artifacts : (prev?.artifacts || []),
+    workspacePath: detail?.workspacePath ?? prev?.workspacePath ?? '',
+    tokens: detail?.tokens ?? prev?.tokens ?? null,
+    totalSteps,
+    hasMore,
+    oldestStepIndex,
+    lastStepIndex,
+  };
 }
 
 function registerServiceWorker() {
@@ -93,6 +130,7 @@ function boot() {
     totpRequired: false,
     theme: initialTheme,
     wsConnected: false,
+    wsShowOfflineBanner: false,
     hasConnectedOnce: false,
     bridge: { online: false, hostname: '', lsConnected: false, capabilities: [] },
     activeTab: 'chat', // 'chat' | 'fleet' | 'monitor'
@@ -108,18 +146,18 @@ function boot() {
     activeConversationId: null,
     activeConversation: null,
     loadingConversation: false,
+    loadingOlderConversation: false,
     composerModel: '',
     queuedAttachments: [],
     pipOpen: false,
     pipWidth: loadSavedPipWidth(),
     monitorUnlocked: false,
     monitorExpiresAt: null,
-    monitorMaxWidth: 960,
-    monitorQuality: 58,
+    monitorMaxWidth: 1600,
+    monitorQuality: 84,
     monitorFps: 2,
     monitorScreenId: '0',
     monitorScreens: [],
-    desktopFrame: null,
     deferredInstallPrompt: null,
   });
 
@@ -138,27 +176,128 @@ function boot() {
   let lastActiveReloadAt = 0;
   let activeReloadInFlight = null;
 
+  // Decoupled desktop frame bus (zero global store churn per video frame)
+  let latestDesktopFrame = null;
+  const frameSubscribers = new Set();
+  function publishDesktopFrame(frame) {
+    if (!frame || !frame.jpegBase64) return;
+    latestDesktopFrame = frame;
+    for (const fn of frameSubscribers) {
+      try {
+        fn(frame);
+      } catch {
+        // ignore subscriber errors
+      }
+    }
+  }
+
+  // SWR LRU cache for up to 20 recently viewed conversations
+  const convDetailCache = createLruCache(20);
+  let captureBusy = false;
+
+  // Silent reconnect grace timer (3.5s) & notification seq tracking
+  let disconnectGraceTimer = null;
+  let lastNotifiedSeq = 0;
+  const recentCompletedToastAt = new Map();
+
+  function syncNativeAuthState(conversationsList = store.getState().conversations) {
+    const st = store.getState();
+    const authed = Boolean(st.authenticated);
+    const activeRemoteTasksCount = authed ? countRunningConversations(conversationsList) : 0;
+    try {
+      window.AgyNative?.setAuthState?.(authed, activeRemoteTasksCount, authed ? lastNotifiedSeq : 0);
+    } catch {
+      // ignore
+    }
+  }
+
+  function handleTaskCompletedEvent(evt) {
+    if (!evt || typeof evt !== 'object') return;
+    const seqNum = Number(evt.seq);
+    if (Number.isFinite(seqNum) && seqNum > 0) {
+      if (seqNum <= lastNotifiedSeq) return;
+      lastNotifiedSeq = seqNum;
+    }
+    const cid = String(evt.conversationId || '');
+    const id = String(evt.id || (Number.isFinite(seqNum) && seqNum > 0 ? `seq-${seqNum}` : `${cid || 'task'}-${Date.now()}`));
+    const title = String(evt.title || '任务已完成');
+    const summary = String(evt.summary || '');
+
+    if (cid) recentCompletedToastAt.set(cid, Date.now());
+
+    if (window.AgyNative && typeof window.AgyNative.notifyTaskCompleted === 'function') {
+      try {
+        window.AgyNative.notifyTaskCompleted(id, cid, title, summary);
+      } catch {
+        // ignore
+      }
+    } else {
+      const st = store.getState();
+      if (!cid || cid !== st.activeConversationId || st.activeTab !== 'chat') {
+        triggerHaptic();
+        showToast(`「${title.slice(0, 18)}」已完成`, {
+          type: 'success',
+          duration: 4200,
+          actionLabel: cid ? '查看' : '',
+          onClick: cid ? () => actions.selectConversation(cid) : null,
+        });
+      }
+    }
+    syncNativeAuthState();
+  }
+
+  async function syncPendingNotifications() {
+    if (!store.getState().authenticated) return;
+    try {
+      const res = await api.getPendingNotifications(lastNotifiedSeq);
+      const events = Array.isArray(res?.notifications)
+        ? res.notifications
+        : Array.isArray(res?.events)
+        ? res.events
+        : [];
+      for (const evt of events) {
+        const seqNum = Number(evt?.seq);
+        if (!Number.isFinite(seqNum) || seqNum > lastNotifiedSeq) {
+          handleTaskCompletedEvent(evt);
+        }
+      }
+      const latestSeq = Number(res?.latestSeq);
+      if (Number.isFinite(latestSeq) && latestSeq > lastNotifiedSeq) {
+        lastNotifiedSeq = latestSeq;
+        syncNativeAuthState();
+      }
+    } catch {
+      // ignore if endpoint unavailable or offline
+    }
+  }
+
   function trackRunTransitions(conversations) {
     if (!Array.isArray(conversations)) return;
     const activeCid = store.getState().activeConversationId;
+    const now = Date.now();
     for (const c of conversations) {
       if (!c || !c.id) continue;
       const wasRunning = prevRunStates.get(c.id);
       const nowRunning = isRunningState(c.runState);
       if (wasRunning === true && !nowRunning) {
-        const title = (c.title || '未命名会话').slice(0, 18);
-        triggerHaptic();
-        if (c.id !== activeCid || store.getState().activeTab !== 'chat') {
-          showToast(`「${title}」已完成`, {
-            type: 'success',
-            duration: 4200,
-            actionLabel: '点击查看',
-            onClick: () => actions.selectConversation(c.id),
-          });
+        const lastToastTs = recentCompletedToastAt.get(c.id) || 0;
+        if (now - lastToastTs > 5000) {
+          recentCompletedToastAt.set(c.id, now);
+          const title = (c.title || '未命名会话').slice(0, 18);
+          triggerHaptic();
+          if (c.id !== activeCid || store.getState().activeTab !== 'chat') {
+            showToast(`「${title}」已完成`, {
+              type: 'success',
+              duration: 4200,
+              actionLabel: '点击查看',
+              onClick: () => actions.selectConversation(c.id),
+            });
+          }
         }
       }
       prevRunStates.set(c.id, nowRunning);
     }
+    syncNativeAuthState(conversations);
   }
 
   const actions = {
@@ -172,20 +311,100 @@ function boot() {
       actions.setTheme(next);
     },
 
-    syncDesktopStream() {
+    syncDesktopStream(forcePause = false) {
       if (!socket) return;
       const st = store.getState();
-      const hidden = document.visibilityState === 'hidden';
+      const hidden = Boolean(forcePause) || document.visibilityState === 'hidden';
       const wantsStream = !hidden && st.authenticated && (st.activeTab === 'monitor' || st.pipOpen);
       const isPipOnly = st.pipOpen && st.activeTab !== 'monitor';
       const pipLarge = isPipOnly && (st.pipWidth || 220) >= 320;
       socket.subscribeDesktop({
         enabled: wantsStream,
-        fps: isPipOnly ? 1 : st.monitorFps,
-        quality: isPipOnly ? (pipLarge ? 58 : 45) : st.monitorQuality,
-        maxWidth: isPipOnly ? (pipLarge ? 960 : 640) : st.monitorMaxWidth,
+        fps: isPipOnly ? 1.5 : st.monitorFps,
+        quality: isPipOnly ? (pipLarge ? 86 : 82) : st.monitorQuality,
+        maxWidth: isPipOnly ? (pipLarge ? 1600 : 1280) : st.monitorMaxWidth,
         screenId: st.monitorScreenId || '0',
       });
+    },
+
+    subscribeDesktopFrame(fn) {
+      if (typeof fn !== 'function') return () => {};
+      frameSubscribers.add(fn);
+      if (latestDesktopFrame) {
+        try {
+          fn(latestDesktopFrame);
+        } catch {
+          // ignore
+        }
+      }
+      return () => {
+        frameSubscribers.delete(fn);
+      };
+    },
+
+    getLatestDesktopFrame() {
+      return latestDesktopFrame;
+    },
+
+    pushDesktopFrame(frame) {
+      publishDesktopFrame(frame);
+    },
+
+    togglePip() {
+      const next = !store.getState().pipOpen;
+      store.setState({ pipOpen: next });
+      actions.syncDesktopStream();
+      if (next) showToast('已开启桌面悬浮画中画', { duration: 1500 });
+    },
+
+    async captureDesktopToChat() {
+      if (captureBusy) return false;
+      captureBusy = true;
+      try {
+        const st = store.getState();
+        showToast('正在截屏并附加到对话…', { duration: 1600 });
+        let jpegBase64 = '';
+        try {
+          const snap = await api.desktopSnapshot({
+            maxWidth: 1920,
+            quality: 90,
+            screenId: st.monitorScreenId || '0',
+          });
+          jpegBase64 = snap?.jpegBase64 || '';
+          if (snap?.jpegBase64) publishDesktopFrame(snap);
+        } catch {
+          jpegBase64 = latestDesktopFrame?.jpegBase64 || '';
+        }
+        if (!jpegBase64) {
+          throw new Error('暂未获取到桌面画面，请稍后重试');
+        }
+        const projectId =
+          st.activeConversation?.conversation?.projectId ||
+          st.filterProjectId ||
+          st.projects?.[0]?.id ||
+          '';
+        const filename = makeCaptureFilename();
+        const uploaded = await api.uploadFile({
+          projectId,
+          filename,
+          contentBase64: jpegBase64,
+        });
+        triggerHaptic();
+        actions.attachScreenshotAndOpenChat({
+          name: uploaded.filename || filename,
+          path: uploaded.savedPath || uploaded.relPath || filename,
+          relPath: uploaded.relPath || '',
+          projectId,
+          isImage: true,
+          previewUrl: `data:image/jpeg;base64,${jpegBase64}`,
+        });
+        return true;
+      } catch (err) {
+        showToast(err?.message || '截屏附加失败', { type: 'error' });
+        return false;
+      } finally {
+        captureBusy = false;
+      }
     },
 
     async syncDesktopLockState() {
@@ -242,11 +461,18 @@ function boot() {
 
     attachScreenshotAndOpenChat(attachment) {
       pendingAttachmentQueue.push(attachment);
-      store.setState((prev) => ({
-        activeTab: 'chat',
-        queuedAttachmentsTick: (prev.queuedAttachmentsTick || 0) + 1,
-      }));
-      actions.syncDesktopStream();
+      const st = store.getState();
+      if (st.activeTab === 'chat' && st.activeConversationId) {
+        store.setState((prev) => ({
+          queuedAttachmentsTick: (prev.queuedAttachmentsTick || 0) + 1,
+        }));
+      } else {
+        store.setState((prev) => ({
+          activeTab: 'chat',
+          queuedAttachmentsTick: (prev.queuedAttachmentsTick || 0) + 1,
+        }));
+        actions.syncDesktopStream();
+      }
       showToast('已截屏并附加到输入框，直接输入问题即可', { type: 'success', duration: 2400 });
     },
 
@@ -341,25 +567,78 @@ function boot() {
 
     async selectConversation(id) {
       if (!id) return;
-      store.setState({
-        activeTab: 'chat',
-        activeConversationId: id,
-        loadingConversation: true,
-      });
+      const cached = convDetailCache.get(id);
+      if (cached) {
+        store.setState({
+          activeTab: 'chat',
+          activeConversationId: id,
+          activeConversation: cached,
+          loadingConversation: false,
+          loadingOlderConversation: false,
+        });
+      } else {
+        store.setState({
+          activeTab: 'chat',
+          activeConversationId: id,
+          activeConversation: null,
+          loadingConversation: true,
+          loadingOlderConversation: false,
+        });
+      }
       actions.syncDesktopStream();
       if (socket) socket.watchConversation(id);
       try {
-        const detail = await api.getConversation(id);
+        const hasTail = Boolean(cached && Number.isFinite(cached.lastStepIndex) && cached.lastStepIndex >= 0);
+        const detail = hasTail
+          ? await api.getConversation(id, cached.lastStepIndex)
+          : await api.getConversation(id, undefined, { limit: 80 });
+        const nextRec = buildConvDetailRecord(detail, cached || null, hasTail ? 'tail' : 'initial');
+        convDetailCache.set(id, nextRec);
         if (store.getState().activeConversationId !== id) return;
         store.setState({
-          activeConversation: detail,
+          activeConversation: nextRec,
           loadingConversation: false,
         });
       } catch (err) {
         if (store.getState().activeConversationId === id) {
           store.setState({ loadingConversation: false });
-          showToast(err?.message || '加载会话详情失败', { type: 'error' });
+          if (!cached) {
+            showToast(err?.message || '加载会话详情失败', { type: 'error' });
+          }
         }
+      }
+    },
+
+    async loadOlderMessages(id) {
+      if (!id) return false;
+      const st = store.getState();
+      if (st.loadingOlderConversation) return false;
+      const cached = convDetailCache.get(id) || (st.activeConversationId === id ? st.activeConversation : null);
+      if (!cached || !cached.hasMore) return false;
+      const oldest = cached.oldestStepIndex;
+      if (!Number.isFinite(oldest) || oldest <= 0) return false;
+
+      store.setState({ loadingOlderConversation: true });
+      try {
+        const detail = await api.getConversation(id, undefined, {
+          beforeStepIndex: oldest,
+          limit: 60,
+        });
+        const nextRec = buildConvDetailRecord(detail, cached, 'older');
+        convDetailCache.set(id, nextRec);
+        if (store.getState().activeConversationId === id) {
+          store.setState({
+            activeConversation: nextRec,
+            loadingOlderConversation: false,
+          });
+        } else {
+          store.setState({ loadingOlderConversation: false });
+        }
+        return true;
+      } catch (err) {
+        store.setState({ loadingOlderConversation: false });
+        showToast(err?.message || '加载更早消息失败', { type: 'error' });
+        return false;
       }
     },
 
@@ -370,7 +649,12 @@ function boot() {
 
     clearActiveConversation() {
       if (socket) socket.watchConversation(null);
-      store.setState({ activeConversationId: null, activeConversation: null, loadingConversation: false });
+      store.setState({
+        activeConversationId: null,
+        activeConversation: null,
+        loadingConversation: false,
+        loadingOlderConversation: false,
+      });
     },
 
     async reloadActiveConversation(force = false) {
@@ -381,9 +665,15 @@ function boot() {
       lastActiveReloadAt = now;
       const task = (async () => {
         try {
-          const detail = await api.getConversation(id);
+          const prev = convDetailCache.get(id) || store.getState().activeConversation;
+          const useTail = !force && prev && Number.isFinite(prev.lastStepIndex) && prev.lastStepIndex >= 0;
+          const detail = useTail
+            ? await api.getConversation(id, prev.lastStepIndex)
+            : await api.getConversation(id, undefined, { limit: 80 });
+          const nextRec = buildConvDetailRecord(detail, prev || null, 'tail');
+          convDetailCache.set(id, nextRec);
           if (store.getState().activeConversationId === id) {
-            store.setState({ activeConversation: detail });
+            store.setState({ activeConversation: nextRec });
           }
         } catch {
           // ignore transient refresh failure
@@ -396,6 +686,7 @@ function boot() {
     },
 
     async onConversationDeleted(deletedId) {
+      convDetailCache.delete(deletedId);
       if (store.getState().activeConversationId === deletedId) {
         actions.clearActiveConversation();
       }
@@ -435,6 +726,10 @@ function boot() {
     // Red-Team Hardened Wipe: clear ALL sensitive in-memory state on sign-out / revoke
     forceSignedOut() {
       closeOverlay();
+      if (disconnectGraceTimer) {
+        clearTimeout(disconnectGraceTimer);
+        disconnectGraceTimer = null;
+      }
       if (socket) {
         socket.disconnect();
         socket = null;
@@ -447,10 +742,20 @@ function boot() {
       shellNodes = null;
       prevRunStates.clear();
       pendingAttachmentQueue = [];
+      convDetailCache.clear();
+      latestDesktopFrame = null;
+      lastNotifiedSeq = 0;
+      recentCompletedToastAt.clear();
+      try {
+        window.AgyNative?.setAuthState?.(false, 0, 0);
+      } catch {
+        // ignore
+      }
       store.setState({
         authenticated: false,
         username: null,
         wsConnected: false,
+        wsShowOfflineBanner: false,
         hasConnectedOnce: false,
         bridge: { online: false, hostname: '', lsConnected: false, capabilities: [] },
         conversations: [],
@@ -461,8 +766,8 @@ function boot() {
         activeConversation: null,
         activeConversationId: null,
         loadingConversation: false,
+        loadingOlderConversation: false,
         queuedAttachments: [],
-        desktopFrame: null,
         monitorUnlocked: false,
         monitorExpiresAt: null,
         pipOpen: false,
@@ -471,7 +776,7 @@ function boot() {
     },
   };
 
-  // Native Android Back Button Bridge
+  // Native Android Back Button & Lifecycle Hooks
   window.__agyHandleBack = () => {
     if (typeof window.__agyCancelVoiceIfOpen === 'function' && window.__agyCancelVoiceIfOpen()) {
       return true;
@@ -496,6 +801,25 @@ function boot() {
     return false;
   };
 
+  window.__agyOnAppResume = () => {
+    if (!store.getState().authenticated) return;
+    actions.syncDesktopStream(false);
+    if (socket) socket.ensureConnected();
+    actions.refreshConversations();
+    actions.reloadActiveConversation(false);
+    syncPendingNotifications();
+  };
+
+  window.__agyOnAppPause = () => {
+    actions.syncDesktopStream(true);
+  };
+
+  window.__agyOpenConversation = (cid) => {
+    if (cid && store.getState().authenticated) {
+      actions.selectConversation(cid);
+    }
+  };
+
   setUnauthorizedHandler(() => {
     if (store.getState().authenticated) {
       showToast('会话已失效，请重新登录', { type: 'error' });
@@ -505,36 +829,61 @@ function boot() {
 
   document.addEventListener('visibilitychange', () => {
     actions.syncDesktopStream();
+    if (document.visibilityState === 'visible' && store.getState().authenticated) {
+      socket?.ensureConnected?.();
+    }
   });
 
   function startSocket() {
     if (socket) socket.disconnect();
     socket = new NexusSocket({
       onStatus(connected, meta = {}) {
-        store.setState((prev) => ({
-          wsConnected: connected,
-          hasConnectedOnce: prev.hasConnectedOnce || connected,
-        }));
         if (connected) {
+          if (disconnectGraceTimer) {
+            clearTimeout(disconnectGraceTimer);
+            disconnectGraceTimer = null;
+          }
+          store.setState((prev) => ({
+            wsConnected: true,
+            wsShowOfflineBanner: false,
+            hasConnectedOnce: prev.hasConnectedOnce || true,
+          }));
           actions.syncDesktopStream();
           if (meta.reconnected) {
             actions.refreshConversations();
             actions.refreshFleets();
             actions.reloadActiveConversation();
             actions.syncDesktopLockState();
+            syncPendingNotifications();
+          }
+        } else {
+          store.setState({ wsConnected: false });
+          if (!disconnectGraceTimer && store.getState().hasConnectedOnce) {
+            disconnectGraceTimer = setTimeout(() => {
+              disconnectGraceTimer = null;
+              const cur = store.getState();
+              if (!cur.wsConnected && cur.authenticated) {
+                store.setState({ wsShowOfflineBanner: true });
+              }
+            }, 3500);
           }
         }
       },
       async onRevoked() {
-        try {
-          const me = await api.me();
-          if (me && me.authenticated) {
-            // Current tab received a fresh session cookie (e.g. after 2FA toggle) — reconnect cleanly
-            startSocket();
-            return;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (attempt > 0) {
+            await new Promise((resolve) => setTimeout(resolve, 150));
           }
-        } catch {
-          // fall through to sign-out
+          try {
+            const me = await api.me();
+            if (me && me.authenticated) {
+              // Current tab received a fresh session cookie (e.g. after 2FA toggle) — reconnect cleanly
+              startSocket();
+              return;
+            }
+          } catch {
+            // fall through to retry or sign-out
+          }
         }
         showToast('所有会话已被远程吊销，请重新登录', { type: 'error' });
         actions.forceSignedOut();
@@ -549,10 +898,20 @@ function boot() {
             patch.monitorUnlocked = Boolean(data.desktopLock.unlocked);
             patch.monitorExpiresAt = data.desktopLock.unlocked ? data.desktopLock.expiresAt || null : null;
           }
+          const seq = Number(data?.lastNotificationSeq ?? data?.latestSeq ?? 0);
+          if (Number.isFinite(seq) && seq > lastNotifiedSeq) {
+            lastNotifiedSeq = seq;
+          }
           store.setState(patch);
+          syncNativeAuthState();
           if (!prevOnline && nextBridge.online) {
             actions.loadAllInitial();
           }
+          return;
+        }
+
+        if (event === 'task.completed') {
+          handleTaskCompletedEvent(data);
           return;
         }
 
@@ -574,28 +933,64 @@ function boot() {
 
         if (event === 'transcript.delta' && data && data.conversationId) {
           const st = store.getState();
-          if (st.activeConversationId === data.conversationId) {
-            const cur = st.activeConversation || { conversation: { id: data.conversationId }, steps: [] };
-            const nextConv = {
-              ...(cur.conversation || { id: data.conversationId }),
-              runState: data.runState || cur.conversation?.runState,
-            };
-            store.setState({
-              activeConversation: {
-                ...cur,
-                conversation: nextConv,
-                steps: mergeSteps(cur.steps, data.steps),
-                subagents: Array.isArray(data.subagents) ? data.subagents : cur.subagents,
-                artifacts: Array.isArray(data.artifacts) ? data.artifacts : cur.artifacts,
-              },
-            });
+          const cid = data.conversationId;
+          const baseRec =
+            (st.activeConversationId === cid ? st.activeConversation : null) ||
+            convDetailCache.get(cid) ||
+            { conversation: { id: cid }, steps: [] };
+          const nextConv = {
+            ...(baseRec.conversation || { id: cid }),
+            runState: data.runState || baseRec.conversation?.runState,
+          };
+          const updatedRec = buildConvDetailRecord(
+            {
+              conversation: nextConv,
+              steps: data.steps,
+              subagents: data.subagents,
+              artifacts: data.artifacts,
+              totalSteps: data.totalSteps,
+            },
+            baseRec,
+            'tail'
+          );
+          convDetailCache.set(cid, updatedRec);
+          if (st.activeConversationId === cid) {
+            store.setState({ activeConversation: updatedRec });
           }
           if (data.runState && Array.isArray(st.conversations)) {
             const updatedList = st.conversations.map((c) =>
-              c.id === data.conversationId ? { ...c, runState: data.runState } : c
+              c.id === cid ? { ...c, runState: data.runState } : c
             );
             trackRunTransitions(updatedList);
             store.setState({ conversations: updatedList });
+          }
+          return;
+        }
+
+        if (event === 'thinking.translated' && data && data.conversationId) {
+          const cid = data.conversationId;
+          const items = Array.isArray(data.translations)
+            ? data.translations
+            : data.stepIndex !== undefined
+            ? [{ stepIndex: data.stepIndex, thinkingZh: data.thinkingZh, error: data.error }]
+            : [];
+          if (items.length === 0) return;
+          const patchSteps = items.map((it) => ({
+            stepIndex: it.stepIndex,
+            ...(it.thinkingZh
+              ? { thinkingZh: it.thinkingZh, thinkingTranslating: false, thinkingTranslateError: '' }
+              : {}),
+            ...(it.error ? { thinkingTranslating: false, thinkingTranslateError: String(it.error) } : {}),
+          }));
+          const st = store.getState();
+          const baseRec =
+            (st.activeConversationId === cid ? st.activeConversation : null) || convDetailCache.get(cid);
+          if (baseRec) {
+            const updatedRec = buildConvDetailRecord({ steps: patchSteps }, baseRec, 'tail');
+            convDetailCache.set(cid, updatedRec);
+            if (st.activeConversationId === cid) {
+              store.setState({ activeConversation: updatedRec });
+            }
           }
           return;
         }
@@ -609,16 +1004,15 @@ function boot() {
         }
 
         if (event === 'desktop.frame' && data?.jpegBase64) {
+          publishDesktopFrame(data);
           const st = store.getState();
-          const patch = { desktopFrame: data };
           if (Array.isArray(data.monitors) && data.monitors.length > 0) {
             const sig = data.monitors.map((m) => `${m.id}:${m.width}x${m.height}`).join('|');
             const prevSig = (st.monitorScreens || []).map((m) => `${m.id}:${m.width}x${m.height}`).join('|');
             if (sig !== prevSig) {
-              patch.monitorScreens = data.monitors;
+              store.setState({ monitorScreens: data.monitors });
             }
           }
-          store.setState(patch);
           return;
         }
 
@@ -690,7 +1084,7 @@ function boot() {
         className: 'icon-btn is-compact',
         title: '桌面画中画',
         'aria-label': '桌面画中画',
-        onClick: () => togglePip(),
+        onClick: () => actions.togglePip(),
       },
       createIcon('pip', 17)
     );
@@ -791,7 +1185,7 @@ function boot() {
         className: 'icon-btn is-compact',
         title: '开关桌面画中画',
         'aria-label': '桌面画中画',
-        onClick: () => togglePip(),
+        onClick: () => actions.togglePip(),
       },
       createIcon('pip', 16)
     );
@@ -835,13 +1229,6 @@ function boot() {
       el('div', { className: 'rail-conv-host' }, railConvPanel.root),
       railFooter
     );
-
-    function togglePip() {
-      const next = !store.getState().pipOpen;
-      store.setState({ pipOpen: next });
-      actions.syncDesktopStream();
-      if (next) showToast('已开启桌面悬浮画中画', { duration: 1500 });
-    }
 
     // Subtle connection banner inside main canvas (hidden when healthy)
     const connBannerText = el('span');
@@ -940,9 +1327,9 @@ function boot() {
       const bridgeOnline = Boolean(state.bridge?.online);
       const running = countRunningConversations(state.conversations);
 
-      // Status dots (quiet & clean)
-      let dotCls = 'status-dot is-danger';
-      let hostTitle = '实时通道重连中…';
+      // Status dots (quiet & clean, with 3.5s reconnect grace period)
+      let dotCls = 'status-dot is-warn';
+      let hostTitle = '正在恢复连接…';
       if (bridgeOnline && state.wsConnected) {
         dotCls = running > 0 ? 'status-dot is-pulse' : 'status-dot is-live';
         hostTitle = `${state.bridge.hostname || '桌面已在线'}${running > 0 ? ` · ${running} 运行中` : ''}`;
@@ -953,18 +1340,22 @@ function boot() {
         mobileStatusTag.style.display = 'inline';
         mobileStatusTag.className = 'status-inline-tag is-warn';
         mobileStatusTag.textContent = '桌面离线';
-      } else {
+      } else if (state.wsShowOfflineBanner) {
+        dotCls = 'status-dot is-danger';
+        hostTitle = '实时通道重连中…';
         mobileStatusTag.style.display = 'inline';
         mobileStatusTag.className = 'status-inline-tag is-danger';
         mobileStatusTag.textContent = '重连中';
+      } else {
+        mobileStatusTag.style.display = 'none';
       }
 
       mobileStatusDot.className = dotCls;
       railStatusDot.className = dotCls;
       railStatusDot.title = hostTitle;
 
-      // Subtle offline / reconnect banner inside canvas (only after initial connect attempt)
-      if (!state.wsConnected && state.hasConnectedOnce) {
+      // Subtle offline / reconnect banner inside canvas (only after 3.5s grace period)
+      if (!state.wsConnected && state.hasConnectedOnce && state.wsShowOfflineBanner) {
         connBanner.style.display = 'flex';
         connBanner.className = 'conn-banner is-danger';
         connBannerText.textContent = '实时通道已断开，正在自动重连…';
@@ -1033,6 +1424,16 @@ function boot() {
 
     shellUnsub = store.subscribe(renderAll);
     renderAll(store.getState());
+    syncNativeAuthState();
+
+    try {
+      const pendingCid = window.AgyNative?.consumePendingConversationId?.();
+      if (pendingCid) {
+        actions.selectConversation(pendingCid);
+      }
+    } catch {
+      // ignore
+    }
 
     let resizeTimer = null;
     window.addEventListener('resize', () => {

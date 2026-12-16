@@ -83,14 +83,25 @@ export const api = {
 
   listConversations: (params = {}) => request(`/api/conversations${toQuery(params)}`),
   createConversation: (payload) => request('/api/conversations', { method: 'POST', body: payload }),
-  getConversation: (id, sinceStepIndex) =>
-    request(
-      `/api/conversations/${encodeURIComponent(id)}${
-        sinceStepIndex !== null && sinceStepIndex !== undefined ? toQuery({ sinceStepIndex }) : ''
-      }`
-    ),
+  getConversation: (id, sinceStepIndex, opts = {}) => {
+    const queryObj = {};
+    if (sinceStepIndex !== null && sinceStepIndex !== undefined) {
+      queryObj.sinceStepIndex = sinceStepIndex;
+    }
+    if (opts && opts.limit !== null && opts.limit !== undefined) {
+      queryObj.limit = opts.limit;
+    }
+    if (opts && opts.beforeStepIndex !== null && opts.beforeStepIndex !== undefined) {
+      queryObj.beforeStepIndex = opts.beforeStepIndex;
+    }
+    return request(`/api/conversations/${encodeURIComponent(id)}${toQuery(queryObj)}`);
+  },
   sendMessage: (id, payload) =>
     request(`/api/conversations/${encodeURIComponent(id)}/messages`, { method: 'POST', body: payload }),
+  stopConversation: (id) =>
+    request(`/api/conversations/${encodeURIComponent(id)}/stop`, { method: 'POST', body: {} }),
+  translateThinking: (id, payload = {}) =>
+    request(`/api/conversations/${encodeURIComponent(id)}/translate-thinking`, { method: 'POST', body: payload }),
   updateConversation: (id, annotations) =>
     request(`/api/conversations/${encodeURIComponent(id)}`, {
       method: 'PATCH',
@@ -98,6 +109,13 @@ export const api = {
     }),
   deleteConversation: (id) =>
     request(`/api/conversations/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  getVoiceConfig: () => request('/api/voice/config'),
+  saveVoiceConfig: (payload) => request('/api/voice/config', { method: 'POST', body: payload }),
+  polishVoice: (payload) => request('/api/voice/polish', { method: 'POST', body: payload }),
+  transcribeVoice: (payload) => request('/api/voice/transcribe', { method: 'POST', body: payload }),
+  getPendingNotifications: (sinceSeq) =>
+    request(`/api/notifications/pending${toQuery(sinceSeq !== undefined && sinceSeq !== null ? { sinceSeq } : {})}`),
 
   listFleets: () => request('/api/fleets'),
   launchFleet: (payload) => request('/api/fleets', { method: 'POST', body: payload }),
@@ -116,7 +134,7 @@ export const api = {
   getDesktopLockState: () => request('/api/desktop/lock-state'),
   unlockDesktop: () => request('/api/desktop/unlock', { method: 'POST', body: {} }),
   lockDesktop: () => request('/api/desktop/lock', { method: 'POST', body: {} }),
-  desktopSnapshot: ({ maxWidth = 1280, quality = 65, screenId = '' } = {}) =>
+  desktopSnapshot: ({ maxWidth = 1600, quality = 86, screenId = '' } = {}) =>
     request(`/api/desktop/snapshot${toQuery({ maxWidth, quality, ...(screenId ? { screenId } : {}) })}`),
   desktopControl: (payload) => request('/api/desktop/control', { method: 'POST', body: payload }),
 };
@@ -145,6 +163,8 @@ export class NexusSocket {
     this.retryMs = 1000;
     this.retryTimer = null;
     this.pingTimer = null;
+    this.pongTimer = null;
+    this.lastMessageAt = Date.now();
     this.watchedConversationId = null;
     this.desktopSub = { enabled: false, fps: 1.5, quality: 55, maxWidth: 960, screenId: '0' };
   }
@@ -169,6 +189,42 @@ export class NexusSocket {
     this.onStatus(false, { reconnected: false });
   }
 
+  ensureConnected() {
+    if (this.stopped) return;
+    const state = this.ws ? this.ws.readyState : -1;
+    if (!this.ws || (state !== WebSocket.OPEN && state !== WebSocket.CONNECTING)) {
+      this._clearTimers();
+      this.retryMs = 1000;
+      this._open();
+      return;
+    }
+    if (state === WebSocket.OPEN) {
+      const sentAt = Date.now();
+      this.send({ type: 'ping', ts: sentAt });
+      if (this.pongTimer) {
+        clearTimeout(this.pongTimer);
+        this.pongTimer = null;
+      }
+      this.pongTimer = setTimeout(() => {
+        this.pongTimer = null;
+        if (this.stopped) return;
+        if (this.lastMessageAt < sentAt) {
+          const stale = this.ws;
+          this.ws = null;
+          this._clearTimers();
+          this.retryMs = 1000;
+          this.onStatus(false, { reconnected: false });
+          try {
+            stale?.close?.(4000, 'Ping timeout');
+          } catch {
+            // ignore
+          }
+          this._open();
+        }
+      }, 2500);
+    }
+  }
+
   _clearTimers() {
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
@@ -177,6 +233,10 @@ export class NexusSocket {
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
+    }
+    if (this.pongTimer) {
+      clearTimeout(this.pongTimer);
+      this.pongTimer = null;
     }
   }
 
@@ -189,6 +249,7 @@ export class NexusSocket {
 
     ws.addEventListener('open', () => {
       if (this.ws !== ws) return;
+      this.lastMessageAt = Date.now();
       const reconnected = this.hasConnectedOnce;
       this.hasConnectedOnce = true;
       this.retryMs = 1000;
@@ -201,6 +262,11 @@ export class NexusSocket {
 
     ws.addEventListener('message', (ev) => {
       if (this.ws !== ws) return;
+      this.lastMessageAt = Date.now();
+      if (this.pongTimer) {
+        clearTimeout(this.pongTimer);
+        this.pongTimer = null;
+      }
       let msg;
       try {
         msg = JSON.parse(String(ev.data));
@@ -209,7 +275,12 @@ export class NexusSocket {
       }
       if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'hello') {
-        this.onEvent('hello', { bridge: msg.bridge, desktopLock: msg.desktopLock });
+        this.onEvent('hello', {
+          bridge: msg.bridge,
+          desktopLock: msg.desktopLock,
+          lastNotificationSeq: msg.lastNotificationSeq,
+          latestSeq: msg.latestSeq,
+        });
       } else if (msg.type === 'event' && msg.event) {
         this.onEvent(msg.event, msg.data);
       }

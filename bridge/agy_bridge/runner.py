@@ -19,15 +19,19 @@ from agy_bridge.antigravity_api import (
     AntigravityError,
     ConversationServiceClient,
     ProjectRegistry,
+    append_attachments_to_prompt,
     decode_file_uri,
     format_prompt_for_mode,
     normalize_conversation,
 )
 from agy_bridge.config import BridgeConfig
+from agy_bridge.conversation_stopper import ConversationStopper
 from agy_bridge.desktop_control import DesktopController
 from agy_bridge.fleet_orchestrator import FleetOrchestrator
 from agy_bridge.quota import QuotaService
+from agy_bridge.thought_translator import AsyncThoughtTranslator, is_mostly_chinese
 from agy_bridge.transcript_reader import TranscriptReader
+from agy_bridge.voice_stt import VoiceSttService
 from agy_bridge.workspace_files import WorkspaceFilesService
 
 
@@ -41,6 +45,7 @@ BRIDGE_CAPABILITIES: list[str] = [
     "desktop_control",
     "files",
     "quota",
+    "voice",
 ]
 
 BACKOFF_SCHEDULE_SEC: tuple[float, ...] = (1.0, 2.0, 5.0, 10.0)
@@ -81,8 +86,8 @@ def sanitize_url_for_log(url: str) -> str:
 class DesktopStreamState:
     enabled: bool = False
     fps: float = 1.5
-    quality: int = 55
-    max_width: int = 960
+    quality: int = 84
+    max_width: int = 1600
     screen_id: str = "0"
 
 
@@ -101,6 +106,9 @@ class BridgeDispatcher:
         desktop_controller: DesktopController,
         quota_service: QuotaService,
         hostname: str,
+        thought_translator: AsyncThoughtTranslator | None = None,
+        conversation_stopper: ConversationStopper | None = None,
+        voice_stt: VoiceSttService | None = None,
         now_monotonic: Callable[[], float] | None = None,
     ) -> None:
         self.conv_client = conv_client
@@ -112,6 +120,8 @@ class BridgeDispatcher:
         self.desktop_controller = desktop_controller
         self.quota_service = quota_service
         self.hostname = hostname
+        self.thought_translator = thought_translator
+        self.voice_stt = voice_stt
         self._now_monotonic = now_monotonic or time.monotonic
         self._started_at = self._now_monotonic()
 
@@ -119,6 +129,17 @@ class BridgeDispatcher:
         self.watch_wake_event = asyncio.Event()
         self.desktop_stream_state = DesktopStreamState()
         self.desktop_wake_event = asyncio.Event()
+
+        if conversation_stopper is not None:
+            self.conversation_stopper = conversation_stopper
+            if getattr(self.conversation_stopper, "_on_activity", None) is None:
+                self.conversation_stopper._on_activity = self.watch_wake_event.set
+        else:
+            self.conversation_stopper = ConversationStopper(
+                conv_client=conv_client,
+                agent_api=agent_api,
+                on_activity=self.watch_wake_event.set,
+            )
 
         self._handlers: dict[str, Callable[[dict[str, Any]], Any]] = {
             "system.status": self._rpc_system_status,
@@ -130,6 +151,8 @@ class BridgeDispatcher:
             "conversations.send": self._rpc_conversations_send,
             "conversations.update": self._rpc_conversations_update,
             "conversations.delete": self._rpc_conversations_delete,
+            "conversations.stop": self._rpc_conversations_stop,
+            "thoughts.translate": self._rpc_thoughts_translate,
             "fleet.launch": self._rpc_fleet_launch,
             "fleet.broadcast": self._rpc_fleet_broadcast,
             "fleet.synthesize": self._rpc_fleet_synthesize,
@@ -141,6 +164,7 @@ class BridgeDispatcher:
             "desktop.arm": self._rpc_desktop_arm,
             "watch.set": self._rpc_watch_set,
             "desktop.stream": self._rpc_desktop_stream,
+            "voice.transcribe": self._rpc_voice_transcribe,
         }
 
     def reset_live_streams(self) -> None:
@@ -310,6 +334,34 @@ class BridgeDispatcher:
         )
         return {"conversations": convs}
 
+    def enrich_steps_with_thoughts(self, cid: str, steps: list[dict[str, Any]]) -> None:
+        """Non-blocking thought enrichment: fill cached/Chinese thoughts or enqueue background translation."""
+        for step in steps:
+            thinking = str(step.get("thinking") or "")
+            thinking_zh = step.get("thinkingZh")
+            step_index = step.get("stepIndex")
+            if not thinking.strip():
+                step["thinkingTranslating"] = False
+                continue
+            if thinking_zh:
+                step["thinkingTranslating"] = False
+                continue
+            if is_mostly_chinese(thinking):
+                step["thinkingZh"] = thinking
+                step["thinkingTranslating"] = False
+                continue
+            if self.thought_translator is not None:
+                cached = self.thought_translator.lookup_cached(thinking)
+                if cached:
+                    step["thinkingZh"] = cached
+                    step["thinkingTranslating"] = False
+                else:
+                    step["thinkingTranslating"] = True
+                    if isinstance(step_index, int) and not isinstance(step_index, bool):
+                        self.thought_translator.enqueue(cid, step_index, thinking)
+            else:
+                step["thinkingTranslating"] = False
+
     async def _rpc_conversations_get(self, params: dict[str, Any]) -> dict[str, Any]:
         cid = str(params.get("conversationId") or "").strip()
         if not cid:
@@ -319,6 +371,18 @@ class BridgeDispatcher:
         since_step_index = (
             int(since_raw)
             if since_raw is not None and not isinstance(since_raw, bool)
+            else None
+        )
+        limit_raw = params.get("limit")
+        limit = (
+            int(limit_raw)
+            if limit_raw is not None and not isinstance(limit_raw, bool)
+            else None
+        )
+        before_raw = params.get("beforeStepIndex")
+        before_step_index = (
+            int(before_raw)
+            if before_raw is not None and not isinstance(before_raw, bool)
             else None
         )
 
@@ -331,7 +395,10 @@ class BridgeDispatcher:
             self.transcript_reader.read_transcript,
             cid,
             since_step_index=since_step_index,
+            limit=limit,
+            before_step_index=before_step_index,
         )
+        self.enrich_steps_with_thoughts(cid, transcript["steps"])
         artifacts = await asyncio.to_thread(self.transcript_reader.list_artifacts, cid)
         subagents = await self.get_subagents_merged(cid)
 
@@ -356,6 +423,9 @@ class BridgeDispatcher:
             "artifacts": artifacts,
             "workspacePath": workspace_path,
             "tokens": transcript["tokens"],
+            "totalSteps": transcript["totalSteps"],
+            "hasMore": transcript["hasMore"],
+            "oldestStepIndex": transcript["oldestStepIndex"],
         }
 
     async def _rpc_conversations_create(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -365,7 +435,9 @@ class BridgeDispatcher:
         mode = str(params.get("mode") or "normal").strip()
         tags = params.get("tags") if isinstance(params.get("tags"), list) else None
         raw_prompt = str(params.get("prompt") or "")
+        attachments = params.get("attachments") if isinstance(params.get("attachments"), list) else None
         formatted = format_prompt_for_mode(raw_prompt, mode)
+        formatted = append_attachments_to_prompt(formatted, attachments)
         prompt_items = [{"text": formatted}] if formatted else None
 
         raw_conv = await self.conv_client.create_conversation(
@@ -395,6 +467,44 @@ class BridgeDispatcher:
     async def _rpc_conversations_delete(self, params: dict[str, Any]) -> dict[str, Any]:
         cid = str(params.get("conversationId") or "").strip()
         return await self.conv_client.delete_conversation(cid)
+
+    async def _rpc_conversations_stop(self, params: dict[str, Any]) -> dict[str, Any]:
+        cid = str(params.get("conversationId") or "").strip()
+        if not cid:
+            raise AntigravityError("INVALID_ARGUMENT", "conversationId is required", status=400)
+        return await self.conversation_stopper.stop(cid)
+
+    async def _rpc_thoughts_translate(self, params: dict[str, Any]) -> dict[str, Any]:
+        cid = str(params.get("conversationId") or "").strip()
+        if not cid:
+            raise AntigravityError("INVALID_ARGUMENT", "conversationId is required", status=400)
+        if self.thought_translator is None:
+            return {"ok": True, "queued": 0}
+
+        force = bool(params.get("force", False))
+        raw_indices = params.get("stepIndexes")
+        target_indices: set[int] | None = None
+        if isinstance(raw_indices, list):
+            target_indices = {
+                int(x) for x in raw_indices if isinstance(x, int) and not isinstance(x, bool)
+            }
+
+        transcript = await asyncio.to_thread(self.transcript_reader.read_transcript, cid)
+        queued = 0
+        for step in transcript["steps"]:
+            idx = step.get("stepIndex")
+            if not isinstance(idx, int) or isinstance(idx, bool):
+                continue
+            if target_indices is not None and idx not in target_indices:
+                continue
+            thinking = str(step.get("thinking") or "")
+            if not thinking.strip() or is_mostly_chinese(thinking):
+                continue
+            if not force and (step.get("thinkingZh") or self.thought_translator.lookup_cached(thinking)):
+                continue
+            if self.thought_translator.enqueue(cid, idx, thinking, force=force):
+                queued += 1
+        return {"ok": True, "queued": queued}
 
     async def _rpc_fleet_launch(self, params: dict[str, Any]) -> dict[str, Any]:
         return await self.fleet_orchestrator.launch(params)
@@ -480,8 +590,8 @@ class BridgeDispatcher:
     async def _rpc_desktop_stream(self, params: dict[str, Any]) -> dict[str, Any]:
         enabled = bool(params.get("enabled", False))
         fps = max(0.5, min(5.0, float(params.get("fps") or 1.5)))
-        quality = max(20, min(90, int(params.get("quality") or 55)))
-        max_width = max(480, min(1920, int(params.get("maxWidth") or 960)))
+        quality = max(20, min(95, int(params.get("quality") or 84)))
+        max_width = max(480, min(2560, int(params.get("maxWidth") or 1600)))
         screen_id = str(params.get("screenId") or "0").strip() or "0"
         if hasattr(self.desktop_controller, "set_screen"):
             screen_id = self.desktop_controller.set_screen(screen_id)
@@ -498,6 +608,16 @@ class BridgeDispatcher:
         else:
             self.desktop_wake_event.clear()
         return {"ok": True}
+
+    async def _rpc_voice_transcribe(self, params: dict[str, Any]) -> dict[str, Any]:
+        if self.voice_stt is None:
+            raise AntigravityError("VOICE_STT_UNAVAILABLE", "Local voice STT service is unavailable", status=503)
+        return await self.voice_stt.transcribe_base64(
+            str(params.get("audioBase64") or ""),
+            mime_type=str(params.get("mimeType") or "audio/wav"),
+            language=str(params.get("language") or "zh"),
+            duration_ms=int(params.get("durationMs") or 0),
+        )
 
 
 class BridgeRunner:
@@ -521,9 +641,59 @@ class BridgeRunner:
         self._stop_event = asyncio.Event()
         self._send_lock = asyncio.Lock()
         self._rpc_sem = asyncio.Semaphore(max(1, int(max_concurrent_rpc)))
+        self._active_ws: Any | None = None
+
+        translator = self.dispatcher.thought_translator
+        if translator is not None:
+            prev_cb = translator.on_translated
+
+            async def _chained_on_translated(
+                cid: str,
+                step_index: int,
+                thinking_zh: str | None,
+                error_flag: bool,
+            ) -> None:
+                if prev_cb is not None:
+                    res = prev_cb(cid, step_index, thinking_zh, error_flag)
+                    if inspect.isawaitable(res):
+                        await res
+                await self._push_thought_translation(cid, step_index, thinking_zh, error_flag)
+
+            translator.on_translated = _chained_on_translated
+
+    async def _push_thought_translation(
+        self,
+        cid: str,
+        step_index: int,
+        thinking_zh: str | None,
+        error_flag: bool,
+    ) -> None:
+        ws = self._active_ws
+        if ws is None:
+            return
+        try:
+            await self._send_event(
+                ws,
+                "transcript.delta",
+                {
+                    "conversationId": cid,
+                    "steps": [
+                        {
+                            "stepIndex": step_index,
+                            "thinkingZh": thinking_zh,
+                            "thinkingTranslating": False,
+                            "thinkingTranslateError": bool(error_flag),
+                        }
+                    ],
+                },
+            )
+        except Exception:
+            pass
 
     def stop(self) -> None:
         self._stop_event.set()
+        if self.dispatcher.thought_translator is not None:
+            self.dispatcher.thought_translator.close()
 
     async def _send_json(self, ws: Any, payload: dict[str, Any]) -> None:
         raw = json.dumps(payload, ensure_ascii=False)
@@ -578,6 +748,7 @@ class BridgeRunner:
                 pass
 
     async def _run_session(self, ws: Any) -> None:
+        self._active_ws = ws
         ls_ok = await self.dispatcher.conv_client.check_health()
         await self._send_json(
             ws,
@@ -616,6 +787,7 @@ class BridgeRunner:
                 if exc is not None and not isinstance(exc, asyncio.CancelledError):
                     raise exc
         finally:
+            self._active_ws = None
             self.dispatcher.reset_live_streams()
             for t in (*tasks, stop_waiter):
                 if not t.done():
@@ -735,6 +907,9 @@ class BridgeRunner:
             watched = list(self.dispatcher.watched_conversation_ids)
             if not watched:
                 state_cache.clear()
+                self.dispatcher.watch_wake_event.clear()
+                if self.dispatcher.watched_conversation_ids:
+                    continue
                 await self.dispatcher.watch_wake_event.wait()
                 continue
 
@@ -742,6 +917,8 @@ class BridgeRunner:
             for stale in list(state_cache.keys()):
                 if stale not in watched:
                     state_cache.pop(stale, None)
+
+            self.dispatcher.watch_wake_event.clear()
 
             for cid in watched:
                 try:
@@ -771,6 +948,7 @@ class BridgeRunner:
                         cid,
                         since_step_index=since_idx,
                     )
+                    self.dispatcher.enrich_steps_with_thoughts(cid, transcript["steps"])
                     subagents = await self.dispatcher.get_subagents_merged(cid)
                     artifacts = await asyncio.to_thread(
                         self.dispatcher.transcript_reader.list_artifacts, cid
@@ -808,7 +986,13 @@ class BridgeRunner:
                 except Exception:
                     continue
 
-            await asyncio.sleep(self.transcript_poll_sec)
+            try:
+                await asyncio.wait_for(
+                    self.dispatcher.watch_wake_event.wait(),
+                    timeout=self.transcript_poll_sec,
+                )
+            except asyncio.TimeoutError:
+                pass
 
     async def _desktop_stream_loop(self, ws: Any) -> None:
         """On-demand desktop frame streamer: sleeps with ZERO CPU when disabled."""

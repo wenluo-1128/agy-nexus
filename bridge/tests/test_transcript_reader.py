@@ -133,6 +133,25 @@ class TranscriptReaderTests(unittest.TestCase):
             self.assertEqual([s["stepIndex"] for s in delta["steps"]], [2])
             self.assertEqual(delta["tokens"], {"input": 1200, "output": 350, "cacheRead": 800})
 
+    def test_read_transcript_without_step_index_computes_last_step_index(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            brain_dir = Path(tmp) / "brain"
+            cid = "conv-no-idx"
+            logs_dir = brain_dir / cid / ".system_generated" / "logs"
+            logs_dir.mkdir(parents=True)
+            lines = [
+                json.dumps({"type": "USER_INPUT", "user_request": "First"}),
+                json.dumps({"type": "PLANNER_RESPONSE", "content": "Second"}),
+                json.dumps({"type": "PLANNER_RESPONSE", "content": "Third"}),
+            ]
+            (logs_dir / "transcript_full.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            reader = TranscriptReader(brain_dir=brain_dir)
+            full = reader.read_transcript(cid)
+            self.assertEqual(full["lastStepIndex"], 2)
+            delta = reader.read_transcript(cid, since_step_index=1)
+            self.assertEqual([s["stepIndex"] for s in delta["steps"]], [2])
+
     def test_thought_cache_missing_db_never_crashes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cache = ThoughtTranslationCache(Path(tmp) / "does-not-exist.db")
@@ -230,6 +249,247 @@ class TranscriptReaderTests(unittest.TestCase):
             con.close()
             cache = ThoughtTranslationCache(db_path)
             self.assertIsNone(cache.lookup("hello"))
+
+    def test_incremental_byte_offset_half_line_shrink_mtime_rollback_and_lru_24(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain_dir = Path(tmp) / "brain"
+            cid = "conv-inc"
+            logs_dir = brain_dir / cid / ".system_generated" / "logs"
+            logs_dir.mkdir(parents=True)
+            log_file = logs_dir / "transcript_full.jsonl"
+
+            line0 = json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "one", "input_tokens": 10})
+            line1 = json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "two", "output_tokens": 20})
+            log_file.write_bytes((line0 + "\n").encode("utf-8"))
+
+            reader = TranscriptReader(brain_dir=brain_dir)
+            r0 = reader.read_transcript(cid)
+            self.assertEqual([s["stepIndex"] for s in r0["steps"]], [0])
+            self.assertEqual(r0["totalSteps"], 1)
+            self.assertFalse(r0["hasMore"])
+            self.assertEqual(r0["oldestStepIndex"], 0)
+
+            # Append half-line JSON without trailing newline: byte_offset must NOT advance
+            with log_file.open("ab") as fh:
+                fh.write(b'{"step_index": 1, "type": "PLANNER_RESPONSE", "con')
+            r_half = reader.read_transcript(cid)
+            self.assertEqual([s["stepIndex"] for s in r_half["steps"]], [0])
+            saved_offset = reader._transcript_cache[cid].byte_offset
+            self.assertEqual(saved_offset, len((line0 + "\n").encode("utf-8")))
+
+            # Complete the half-line + newline: must resume from saved_offset without losing step 1
+            with log_file.open("ab") as fh:
+                fh.write(b'tent": "two", "output_tokens": 20}\n')
+            r_full = reader.read_transcript(cid)
+            self.assertEqual([s["stepIndex"] for s in r_full["steps"]], [0, 1])
+            self.assertEqual(r_full["steps"][1]["content"], "two")
+            self.assertEqual(r_full["tokens"], {"input": 10, "output": 20, "cacheRead": 0})
+
+            # Shrink file -> resets from 0
+            new_line = json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "reset"}) + "\n"
+            log_file.write_text(new_line, encoding="utf-8")
+            r_shrink = reader.read_transcript(cid)
+            self.assertEqual(len(r_shrink["steps"]), 1)
+            self.assertEqual(r_shrink["steps"][0]["content"], "reset")
+
+            # mtime rollback with larger size -> resets from 0
+            st = log_file.stat()
+            replaced = (
+                json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "rolled-back-0"}) + "\n"
+                + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "rolled-back-1"}) + "\n"
+            )
+            log_file.write_text(replaced, encoding="utf-8")
+            older_ns = max(1_000_000_000, st.st_mtime_ns - 10_000_000_000)
+            os.utime(log_file, ns=(older_ns, older_ns))
+            r_rb = reader.read_transcript(cid)
+            self.assertEqual([s["content"] for s in r_rb["steps"]], ["rolled-back-0", "rolled-back-1"])
+
+            # LRU eviction cap = 24
+            for i in range(25):
+                sub_cid = f"conv-lru-{i:02d}"
+                sub_dir = brain_dir / sub_cid / ".system_generated" / "logs"
+                sub_dir.mkdir(parents=True)
+                (sub_dir / "transcript_full.jsonl").write_text(
+                    json.dumps({"step_index": 0, "content": sub_cid}) + "\n", encoding="utf-8"
+                )
+                reader.read_transcript(sub_cid)
+            self.assertLessEqual(len(reader._transcript_cache), 24)
+            self.assertNotIn(cid, reader._transcript_cache)
+            self.assertNotIn("conv-lru-00", reader._transcript_cache)
+            self.assertIn("conv-lru-24", reader._transcript_cache)
+
+    def test_pagination_limit_and_before_step_index_and_tool_truncation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            brain_dir = Path(tmp) / "brain"
+            cid = "conv-page"
+            logs_dir = brain_dir / cid / ".system_generated" / "logs"
+            logs_dir.mkdir(parents=True)
+
+            big_output = "X" * 6500
+            big_result = "Y" * 7000
+            big_args_str = "Z" * 6200
+            lines = [
+                json.dumps({"step_index": i, "type": "PLANNER_RESPONSE", "content": f"step-{i}"})
+                for i in range(4)
+            ]
+            lines.append(
+                json.dumps(
+                    {
+                        "step_index": 4,
+                        "type": "PLANNER_RESPONSE",
+                        "content": "step-4",
+                        "tool_calls": [
+                            {
+                                "name": "run_command",
+                                "output": big_output,
+                                "result": big_result,
+                                "args": {"CommandLine": big_args_str, "note": "short"},
+                            },
+                            {
+                                "name": "raw_args_tool",
+                                "args": big_args_str,
+                            },
+                        ],
+                    }
+                )
+            )
+            (logs_dir / "transcript_full.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            reader = TranscriptReader(brain_dir=brain_dir)
+
+            # Backward compatible full read
+            full = reader.read_transcript(cid)
+            self.assertEqual(len(full["steps"]), 5)
+            self.assertEqual(full["totalSteps"], 5)
+            self.assertFalse(full["hasMore"])
+            self.assertEqual(full["oldestStepIndex"], 0)
+
+            # Tail limit=2
+            tail2 = reader.read_transcript(cid, limit=2)
+            self.assertEqual([s["stepIndex"] for s in tail2["steps"]], [3, 4])
+            self.assertEqual(tail2["totalSteps"], 5)
+            self.assertTrue(tail2["hasMore"])
+            self.assertEqual(tail2["oldestStepIndex"], 3)
+
+            # Tool calls truncation check on step 4
+            tc0 = tail2["steps"][1]["toolCalls"][0]
+            self.assertEqual(tc0["output"], "X" * 6000 + "\n...[已截断]")
+            self.assertEqual(tc0["result"], "Y" * 6000 + "\n...[已截断]")
+            self.assertEqual(tc0["args"]["CommandLine"], "Z" * 6000 + "\n...[已截断]")
+            self.assertEqual(tc0["args"]["note"], "short")
+            tc1 = tail2["steps"][1]["toolCalls"][1]
+            self.assertEqual(tc1["args"], "Z" * 6000 + "\n...[已截断]")
+
+            # Backward pagination: before_step_index=3, limit=2 -> [1, 2], hasMore=True
+            prev2 = reader.read_transcript(cid, before_step_index=3, limit=2)
+            self.assertEqual([s["stepIndex"] for s in prev2["steps"]], [1, 2])
+            self.assertTrue(prev2["hasMore"])
+            self.assertEqual(prev2["oldestStepIndex"], 1)
+
+            # Final page: before_step_index=1, limit=2 -> [0], hasMore=False
+            first = reader.read_transcript(cid, before_step_index=1, limit=2)
+            self.assertEqual([s["stepIndex"] for s in first["steps"]], [0])
+            self.assertFalse(first["hasMore"])
+            self.assertEqual(first["oldestStepIndex"], 0)
+
+    def test_sqlite_mtime_cache_and_batch_lookup_optimization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_db = root / "cache.db"
+            con = sqlite3.connect(str(cache_db))
+            con.execute(
+                """
+                CREATE TABLE translations (
+                    cache_key TEXT PRIMARY KEY,
+                    provider_sig TEXT NOT NULL,
+                    source_hash TEXT NOT NULL,
+                    translated_text TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                )
+                """
+            )
+            t1, t2 = "First thought", "Second thought"
+            h1 = hashlib.sha256(t1.encode("utf-8")).hexdigest()
+            h2 = hashlib.sha256(t2.encode("utf-8")).hexdigest()
+            con.execute("INSERT INTO translations VALUES ('k1', 'p', ?, '思考一', 1.0)", (h1,))
+            con.execute("INSERT INTO translations VALUES ('k2', 'p', ?, '思考二', 2.0)", (h2,))
+            con.commit()
+            con.close()
+
+            open_count = 0
+            orig_connect = sqlite3.connect
+
+            class CountingThoughtCache(ThoughtTranslationCache):
+                pass
+
+            from unittest.mock import patch
+
+            def counting_connect(*args, **kwargs):
+                nonlocal open_count
+                open_count += 1
+                return orig_connect(*args, **kwargs)
+
+            tc = CountingThoughtCache(cache_db)
+            with patch("agy_bridge.transcript_reader.sqlite3.connect", side_effect=counting_connect):
+                res1 = tc.lookup_many([t1, t2, "missing"])
+                self.assertEqual(res1, {t1: "思考一", t2: "思考二"})
+                self.assertEqual(open_count, 1)  # single connection + batch query
+
+                # Repeated lookup with unchanged DB/WAL hits memory cache -> 0 sqlite connects!
+                res2 = tc.lookup_many([t1, t2, "missing"])
+                self.assertEqual(res2, {t1: "思考一", t2: "思考二"})
+                self.assertEqual(open_count, 1)
+
+            # Modify DB -> cache invalidates and picks up new entry
+            t3 = "Third thought"
+            h3 = hashlib.sha256(t3.encode("utf-8")).hexdigest()
+            con = sqlite3.connect(str(cache_db))
+            con.execute("INSERT INTO translations VALUES ('k3', 'p', ?, '思考三', 3.0)", (h3,))
+            con.commit()
+            con.close()
+            res3 = tc.lookup_many([t1, t3])
+            self.assertEqual(res3, {t1: "思考一", t3: "思考三"})
+
+            # Summaries DB snapshot cache test
+            sum_db = root / "summaries.db"
+            scon = sqlite3.connect(str(sum_db))
+            scon.execute("CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL)")
+            scon.execute(
+                """
+                CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    step_count INTEGER NOT NULL DEFAULT 0,
+                    last_modified_time TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT '',
+                    agent_name TEXT NOT NULL DEFAULT '',
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',
+                    not_fully_idle INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            scon.execute("INSERT INTO conversation_parents VALUES ('c-child', 'c-root')")
+            scon.execute(
+                "INSERT INTO conversation_summaries VALUES ('c-child', 'Child', 3, '2026-12-16T00:00:00Z', 'RUNNING', 'Worker', 'c-root', 1)"
+            )
+            scon.commit()
+            scon.close()
+
+            reader = TranscriptReader(brain_dir=root / "brain", summaries_db_path=sum_db)
+            sum_opens = 0
+
+            def counting_sum_connect(*args, **kwargs):
+                nonlocal sum_opens
+                sum_opens += 1
+                return orig_connect(*args, **kwargs)
+
+            with patch("agy_bridge.transcript_reader.sqlite3.connect", side_effect=counting_sum_connect):
+                self.assertEqual(reader.get_child_counts(), {"c-root": 1})
+                self.assertEqual(len(reader.get_subagents_from_db("c-root")), 1)
+                self.assertEqual(reader.get_child_counts(), {"c-root": 1})
+                self.assertEqual(sum_opens, 1)  # snapshot cached across both methods!
 
 
 if __name__ == "__main__":

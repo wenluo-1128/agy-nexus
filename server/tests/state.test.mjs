@@ -4,6 +4,7 @@ import {
   SQUAD_PRESETS,
   buildSquadAgents,
   countRunningConversations,
+  createLruCache,
   createStore,
   dedupePendingMessages,
   filterConversations,
@@ -13,8 +14,11 @@ import {
   groupModels,
   groupModelsByFamily,
   groupTimelineItems,
+  isCancellingState,
+  isLikelyChinese,
   isRasterImageName,
   mergeFleetsWithConversations,
+  mergePaginatedSteps,
   parseUserMessageAttachments,
   pickPrimaryQuota,
 } from '../public/js/state.mjs';
@@ -23,7 +27,7 @@ test('filterConversations filters by project, running state, archive flag, searc
   const items = [
     {
       id: 'c1',
-      projectId: 'p-admin',
+      projectId: 'p-demo',
       projectName: 'admin',
       title: '部署 AGY Nexus',
       summary: '云端中继搭建',
@@ -34,7 +38,7 @@ test('filterConversations filters by project, running state, archive flag, searc
     },
     {
       id: 'c2',
-      projectId: 'p-admin',
+      projectId: 'p-demo',
       projectName: 'admin',
       title: '前端 PWA 开发',
       summary: '极简暗黑界面',
@@ -56,7 +60,7 @@ test('filterConversations filters by project, running state, archive flag, searc
     },
     {
       id: 'c4',
-      projectId: 'p-admin',
+      projectId: 'p-demo',
       projectName: 'admin',
       title: '旧版归档任务',
       summary: '已归档',
@@ -73,7 +77,7 @@ test('filterConversations filters by project, running state, archive flag, searc
     ['c2', 'c3', 'c1']
   );
 
-  const byProject = filterConversations(items, { projectId: 'p-admin' });
+  const byProject = filterConversations(items, { projectId: 'p-demo' });
   assert.deepEqual(
     byProject.map((c) => c.id),
     ['c2', 'c1']
@@ -91,7 +95,7 @@ test('filterConversations filters by project, running state, archive flag, searc
     ['c2']
   );
 
-  const withArchived = filterConversations(items, { projectId: 'p-admin', includeArchived: true });
+  const withArchived = filterConversations(items, { projectId: 'p-demo', includeArchived: true });
   assert.equal(withArchived.length, 3);
   assert.equal(countRunningConversations(items), 2);
 });
@@ -102,7 +106,7 @@ test('mergeFleetsWithConversations enriches member status from live conversation
       id: 'flt-1',
       name: '全栈攻坚小队',
       goal: '开发移动端控制面板',
-      projectId: 'p-admin',
+      projectId: 'p-demo',
       createdAt: '2026-12-15T10:00:00Z',
       agents: [
         { role: '架构师', title: '架构设计', model: 'gemini-4-pro', conversationId: 'conv-1', status: 'running' },
@@ -133,18 +137,18 @@ test('mergeFleetsWithConversations enriches member status from live conversation
 test('SQUAD_PRESETS and buildSquadAgents generate tailored prompts for preset and custom squads', () => {
   assert.equal(SQUAD_PRESETS.length, 5);
   const fullstack = buildSquadAgents('fullstack', '上线一个高安全远程终端', {
-    projectId: 'p-admin',
+    projectId: 'p-demo',
     defaultModel: 'gemini-4-neon',
   });
   assert.equal(fullstack.length, 4);
   assert.ok(fullstack.every((a) => a.prompt.includes('上线一个高安全远程终端')));
-  assert.ok(fullstack.every((a) => a.projectId === 'p-admin' && a.model === 'gemini-4-neon'));
+  assert.ok(fullstack.every((a) => a.projectId === 'p-demo' && a.model === 'gemini-4-neon'));
 
-  const research = buildSquadAgents('research', '对比方案 A 和 B', { projectId: 'p-admin' });
+  const research = buildSquadAgents('research', '对比方案 A 和 B', { projectId: 'p-demo' });
   assert.equal(research.length, 5);
 
   const custom = buildSquadAgents('custom', '多模块并发扫描', {
-    projectId: 'p-admin',
+    projectId: 'p-demo',
     customCount: 6,
   });
   assert.equal(custom.length, 6);
@@ -284,9 +288,9 @@ test('parseUserMessageAttachments strips workspace attachment block and extracts
     '帮我看看这两张截图',
     '',
     '[已附加工作区文件]',
-    '- 20261215_shot.jpg: C:/projects/admin/.agy-nexus-uploads/20261215_shot.jpg',
-    '- icon.svg: C:/projects/admin/.agy-nexus-uploads/icon.svg',
-    '- report.pdf: C:/projects/admin/.agy-nexus-uploads/report.pdf',
+    '- 20261215_shot.jpg: C:/workspace/demo/.agy-nexus-uploads/20261215_shot.jpg',
+    '- icon.svg: C:/workspace/demo/.agy-nexus-uploads/icon.svg',
+    '- report.pdf: C:/workspace/demo/.agy-nexus-uploads/report.pdf',
   ].join('\n');
 
   const parsed = parseUserMessageAttachments(raw);
@@ -330,4 +334,63 @@ test('groupModelsByFamily groups effort variants in ascending order while keepin
   );
   assert.equal(formatModelChipLabel(models[0]), 'Gemini 4 Neon · 极高');
   assert.equal(formatModelChipLabel(models[4]), 'Orchestrator (Neon)');
+});
+
+test('isCancellingState detects RUN_STATE_CANCELLING and CANCELLING', () => {
+  assert.equal(isCancellingState('RUN_STATE_CANCELLING'), true);
+  assert.equal(isCancellingState('cancelling'), true);
+  assert.equal(isCancellingState('RUN_STATE_RUNNING'), false);
+  assert.equal(isCancellingState('RUN_STATE_IDLE'), false);
+  assert.equal(isCancellingState(''), false);
+  assert.equal(isCancellingState(null), false);
+});
+
+test('isLikelyChinese identifies Chinese-dominant and mixed Chinese technical text accurately', () => {
+  assert.equal(isLikelyChinese(''), false);
+  assert.equal(isLikelyChinese(null), false);
+  assert.equal(isLikelyChinese('Let me inspect the WebSocket connection and check error handling.'), false);
+  assert.equal(isLikelyChinese('I should inspect the 思考过程 before replying.'), false);
+  assert.equal(isLikelyChinese('这是中文思考过程，先检查 WebSocket 重连逻辑，再更新状态栏。'), true);
+  assert.equal(isLikelyChinese('先检查 config.json 配置项，然后调用 api.polishVoice() 验证接口返回字段是否正确。'), true);
+  assert.equal(isLikelyChinese('正在分析问题'), true);
+});
+
+test('mergePaginatedSteps deduplicates by stepIndex and sorts ascending while preserving translated thinking', () => {
+  const older = [
+    { stepIndex: 10, type: 'USER_INPUT', content: 'old question' },
+    { stepIndex: 12, type: 'ASSISTANT', content: 'old reply', thinking: 'raw', thinkingZh: '旧译文' },
+  ];
+  const existing = [
+    { stepIndex: 12, type: 'ASSISTANT', content: 'old reply', thinking: 'raw', thinkingZh: '最新译文' },
+    { stepIndex: 15, type: 'ASSISTANT', content: 'newer reply' },
+  ];
+  const merged = mergePaginatedSteps(older, existing);
+  assert.deepEqual(
+    merged.map((s) => s.stepIndex),
+    [10, 12, 15]
+  );
+  assert.equal(merged[1].thinkingZh, '最新译文');
+
+  // If older had thinkingZh and existing didn't, retain it
+  const merged2 = mergePaginatedSteps(
+    [{ stepIndex: 5, thinking: 'abc', thinkingZh: '已有译文' }],
+    [{ stepIndex: 5, thinking: 'abc' }]
+  );
+  assert.equal(merged2[0].thinkingZh, '已有译文');
+});
+
+test('createLruCache evicts least-recently-used entries beyond maxSize and refreshes on get', () => {
+  const cache = createLruCache(2);
+  cache.set('a', 1);
+  cache.set('b', 2);
+  assert.equal(cache.get('a'), 1); // 'a' becomes most recently used
+  cache.set('c', 3); // should evict 'b'
+  assert.equal(cache.has('b'), false);
+  assert.equal(cache.get('a'), 1);
+  assert.equal(cache.get('c'), 3);
+  assert.equal(cache.size(), 2);
+  cache.delete('a');
+  assert.equal(cache.size(), 1);
+  cache.clear();
+  assert.equal(cache.size(), 0);
 });

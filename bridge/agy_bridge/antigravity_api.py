@@ -9,6 +9,8 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -130,6 +132,25 @@ def format_prompt_for_mode(prompt: str, mode: str = "normal") -> str:
     return text
 
 
+def append_attachments_to_prompt(text: str, attachments: list[dict[str, Any]] | None) -> str:
+    """Append normalized workspace attachment references to a prompt string."""
+    out = str(text or "")
+    if not attachments:
+        return out
+    lines = ["[已附加工作区文件]"]
+    for att in attachments:
+        if not isinstance(att, dict):
+            continue
+        att_name = str(att.get("name") or "")
+        att_path = str(att.get("path") or "")
+        if att_path:
+            lines.append(f"- {att_name}: {att_path}" if att_name else f"- {att_path}")
+    if len(lines) <= 1:
+        return out
+    block = "\n".join(lines)
+    return f"{out}\n\n{block}" if out.strip() else block
+
+
 def normalize_conversation(
     raw: dict[str, Any],
     project_map: dict[str, str] | None = None,
@@ -189,71 +210,120 @@ def normalize_conversation(
 
 
 class ProjectRegistry:
-    """Reads Antigravity registered projects from ~/.gemini/config/projects/*.json."""
+    """Reads Antigravity registered projects from ~/.gemini/config/projects/*.json with 3s TTL + mtime cache."""
 
-    def __init__(self, projects_dir: Path) -> None:
+    def __init__(
+        self,
+        projects_dir: Path,
+        *,
+        ttl_sec: float = 3.0,
+        now_monotonic: Callable[[], float] | None = None,
+    ) -> None:
         self.projects_dir = Path(projects_dir)
+        self._ttl_sec = max(0.0, float(ttl_sec))
+        self._now_monotonic = now_monotonic or time.monotonic
+        self._lock = threading.Lock()
+        self._cache_projects: list[dict[str, Any]] | None = None
+        self._cache_sig: tuple[int, tuple[tuple[str, int, int], ...]] | None = None
+        self._cache_ts: float = 0.0
+
+    def _compute_dir_sig(
+        self,
+    ) -> tuple[int, tuple[tuple[str, int, int], ...], list[Path]] | None:
+        if not self.projects_dir.exists() or not self.projects_dir.is_dir():
+            return None
+        try:
+            dir_st = self.projects_dir.stat()
+            dir_mtime_ns = int(dir_st.st_mtime_ns)
+            entries = sorted(self.projects_dir.glob("*.json"))
+            file_stats: list[tuple[str, int, int]] = []
+            for entry in entries:
+                try:
+                    st = entry.stat()
+                    file_stats.append((entry.name, int(st.st_mtime_ns), int(st.st_size)))
+                except OSError:
+                    file_stats.append((entry.name, 0, 0))
+            return dir_mtime_ns, tuple(file_stats), entries
+        except OSError:
+            return None
 
     def list_projects(self) -> list[dict[str, Any]]:
-        if not self.projects_dir.exists() or not self.projects_dir.is_dir():
-            return []
+        with self._lock:
+            sig_info = self._compute_dir_sig()
+            if sig_info is None:
+                self._cache_projects = None
+                self._cache_sig = None
+                return []
 
-        projects: list[dict[str, Any]] = []
-        for entry in sorted(self.projects_dir.glob("*.json")):
-            try:
-                data = json.loads(entry.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(data, dict):
-                continue
+            dir_mtime_ns, file_stats, entries = sig_info
+            sig = (dir_mtime_ns, file_stats)
+            now = self._now_monotonic()
+            if (
+                self._cache_projects is not None
+                and self._cache_sig == sig
+                and (now - self._cache_ts) < self._ttl_sec
+            ):
+                return [dict(p) for p in self._cache_projects]
 
-            pid = str(data.get("id") or "").strip()
-            if not pid or pid == "default-cli-project":
-                continue
-            if "sidecar" in data:
-                continue
-
-            name = str(data.get("name") or pid).strip()
-            folder_uri = ""
-            is_git = False
-
-            resources = (
-                data.get("projectResources", {}).get("resources", [])
-                if isinstance(data.get("projectResources"), dict)
-                else []
-            )
-            if isinstance(resources, list):
-                for res in resources:
-                    if not isinstance(res, dict):
-                        continue
-                    if isinstance(res.get("gitFolder"), dict) and res["gitFolder"].get("folderUri"):
-                        folder_uri = str(res["gitFolder"]["folderUri"])
-                        is_git = True
-                        break
-                    if res.get("folderUri"):
-                        folder_uri = str(res["folderUri"])
-                        break
-
-            folder_path = decode_file_uri(folder_uri)
-            if folder_path and not is_git:
+            projects: list[dict[str, Any]] = []
+            for entry in entries:
                 try:
-                    if (Path(folder_path) / ".git").exists():
-                        is_git = True
-                except OSError:
-                    pass
+                    data = json.loads(entry.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(data, dict):
+                    continue
 
-            projects.append(
-                {
-                    "id": pid,
-                    "name": name,
-                    "folderPath": folder_path,
-                    "folderUri": folder_uri,
-                    "isGit": is_git,
-                }
-            )
+                pid = str(data.get("id") or "").strip()
+                if not pid or pid == "default-cli-project":
+                    continue
+                if "sidecar" in data:
+                    continue
 
-        projects.sort(key=lambda p: (p["name"].lower(), p["id"]))
-        return projects
+                name = str(data.get("name") or pid).strip()
+                folder_uri = ""
+                is_git = False
+
+                resources = (
+                    data.get("projectResources", {}).get("resources", [])
+                    if isinstance(data.get("projectResources"), dict)
+                    else []
+                )
+                if isinstance(resources, list):
+                    for res in resources:
+                        if not isinstance(res, dict):
+                            continue
+                        if isinstance(res.get("gitFolder"), dict) and res["gitFolder"].get("folderUri"):
+                            folder_uri = str(res["gitFolder"]["folderUri"])
+                            is_git = True
+                            break
+                        if res.get("folderUri"):
+                            folder_uri = str(res["folderUri"])
+                            break
+
+                folder_path = decode_file_uri(folder_uri)
+                if folder_path and not is_git:
+                    try:
+                        if (Path(folder_path) / ".git").exists():
+                            is_git = True
+                    except OSError:
+                        pass
+
+                projects.append(
+                    {
+                        "id": pid,
+                        "name": name,
+                        "folderPath": folder_path,
+                        "folderUri": folder_uri,
+                        "isGit": is_git,
+                    }
+                )
+
+            projects.sort(key=lambda p: (p["name"].lower(), p["id"]))
+            self._cache_projects = projects
+            self._cache_sig = sig
+            self._cache_ts = self._now_monotonic()
+            return [dict(p) for p in projects]
 
     def get_project(self, project_id: str) -> dict[str, Any] | None:
         if not project_id:
@@ -446,8 +516,8 @@ async def _default_command_runner(
             env=env,
             creationflags=creationflags,
         )
-    except FileNotFoundError as exc:
-        return 127, "", str(exc)
+    except OSError as exc:
+        return (127 if isinstance(exc, FileNotFoundError) else 1), "", str(exc)
 
     try:
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
@@ -525,18 +595,7 @@ class AgentApiClient:
     ) -> dict[str, Any]:
         cid = validate_conversation_id(conversation_id)
         clean_model = validate_model_name(model)
-        text = str(content or "")
-        if attachments:
-            lines = ["", "[已附加工作区文件]"]
-            for att in attachments:
-                if not isinstance(att, dict):
-                    continue
-                att_name = str(att.get("name") or "")
-                att_path = str(att.get("path") or "")
-                if att_path:
-                    lines.append(f"- {att_name}: {att_path}" if att_name else f"- {att_path}")
-            if len(lines) > 2:
-                text = text + "\n" + "\n".join(lines)
+        text = append_attachments_to_prompt(str(content or ""), attachments)
 
         if not text.strip():
             raise AntigravityError("INVALID_ARGUMENT", "prompt content cannot be empty", status=400)

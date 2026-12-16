@@ -3,9 +3,10 @@ import { showToast } from '../components/modal.mjs';
 import { clear, createIcon, el, triggerHaptic } from '../dom.mjs';
 
 const QUALITY_PRESETS = [
-  { id: 'eco', label: '省流 640p', short: '640p', maxWidth: 640, quality: 45 },
-  { id: 'std', label: '标准 960p', short: '960p', maxWidth: 960, quality: 58 },
-  { id: 'hd', label: '清晰 1280p', short: '1280p', maxWidth: 1280, quality: 72 },
+  { id: 'std', label: '流畅 1280p', short: '1280p', maxWidth: 1280, quality: 78 },
+  { id: 'hd', label: '高清 1600p', short: '1600p', maxWidth: 1600, quality: 84 },
+  { id: 'fhd', label: '超清 2K', short: '1920p', maxWidth: 1920, quality: 88 },
+  { id: 'raw', label: '原画 2560p', short: '原画', maxWidth: 2560, quality: 93 },
 ];
 
 const FPS_OPTIONS = [1, 2, 3];
@@ -69,12 +70,6 @@ function formatLeaseRemaining(expiresAt) {
   const mins = Math.ceil(remSec / 60);
   if (remSec < 60) return `触控已解锁 · 剩余 ${remSec} 秒`;
   return `触控已解锁 · ${mins}分钟内有效`;
-}
-
-function makeCaptureFilename() {
-  const d = new Date();
-  const pad = (n) => String(n).padStart(2, '0');
-  return `desktop-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.jpg`;
 }
 
 export function createMonitorView({ store, actions }) {
@@ -404,7 +399,7 @@ export function createMonitorView({ store, actions }) {
         screenId: nextId,
       });
       if (snap?.jpegBase64) {
-        store.setState({ desktopFrame: snap });
+        actions.pushDesktopFrame?.(snap);
       }
     } catch {
       // stream loop will refresh next tick
@@ -450,48 +445,10 @@ export function createMonitorView({ store, actions }) {
         local.captureBusy = true;
         captureAskBtn.disabled = true;
         try {
-          const st = store.getState();
-          showToast('正在截屏并附加到对话…', { duration: 1600 });
-          let jpegBase64 = '';
-          try {
-            const snap = await api.desktopSnapshot({
-              maxWidth: 1280,
-              quality: 78,
-              screenId: st.monitorScreenId || '0',
-            });
-            jpegBase64 = snap?.jpegBase64 || '';
-            if (snap?.jpegBase64) store.setState({ desktopFrame: snap });
-          } catch {
-            jpegBase64 = st.desktopFrame?.jpegBase64 || '';
-          }
-          if (!jpegBase64) {
-            throw new Error('暂未获取到桌面画面，请稍后重试');
-          }
-          const projectId =
-            st.activeConversation?.conversation?.projectId ||
-            st.filterProjectId ||
-            st.projects?.[0]?.id ||
-            '';
-          const filename = makeCaptureFilename();
-          const uploaded = await api.uploadFile({
-            projectId,
-            filename,
-            contentBase64: jpegBase64,
-          });
-          triggerHaptic();
           if (local.isFullscreen) {
             exitFullscreen();
           }
-          actions.attachScreenshotAndOpenChat({
-            name: uploaded.filename || filename,
-            path: uploaded.savedPath || uploaded.relPath || filename,
-            relPath: uploaded.relPath || '',
-            projectId,
-            isImage: true,
-            previewUrl: `data:image/jpeg;base64,${jpegBase64}`,
-          });
-        } catch (err) {
-          showToast(err?.message || '截屏附加失败', { type: 'error' });
+          await actions.captureDesktopToChat?.();
         } finally {
           local.captureBusy = false;
           captureAskBtn.disabled = false;
@@ -518,7 +475,7 @@ export function createMonitorView({ store, actions }) {
             quality: st.monitorQuality,
             screenId: st.monitorScreenId || '0',
           });
-          store.setState({ desktopFrame: frame });
+          actions.pushDesktopFrame?.(frame);
           showToast('已刷新单帧画面', { duration: 1200 });
         } catch (err) {
           showToast(err?.message || '获取截屏失败', { type: 'error' });
@@ -941,9 +898,9 @@ export function createMonitorView({ store, actions }) {
     document.body.appendChild(stageCard);
 
     const st = store.getState();
-    if (st.monitorMaxWidth < 1280) {
+    if (st.monitorMaxWidth < 1920) {
       local.prevStreamPreset = { maxWidth: st.monitorMaxWidth, quality: st.monitorQuality };
-      store.setState({ monitorMaxWidth: 1280, monitorQuality: 72 });
+      store.setState({ monitorMaxWidth: 1920, monitorQuality: 88 });
       actions.syncDesktopStream();
     }
 
@@ -1074,6 +1031,30 @@ export function createMonitorView({ store, actions }) {
     }, 15_000);
   }
 
+  function applyFrame(frame) {
+    if (frame && frame.jpegBase64) {
+      if (frame.ts !== local.lastFrameTs) {
+        local.lastFrameTs = frame.ts;
+        imgEl.src = `data:image/jpeg;base64,${frame.jpegBase64}`;
+      }
+      imgEl.style.display = 'block';
+      emptyOverlay.style.display = 'none';
+      resBadge.textContent = `${frame.width || '?'}×${frame.height || '?'}`;
+      viewportExpandBtn.style.display = !local.isFullscreen ? 'inline-flex' : 'none';
+    } else {
+      imgEl.style.display = 'none';
+      emptyOverlay.style.display = 'flex';
+      resBadge.textContent = store.getState().bridge?.online ? '' : '桌面离线';
+      viewportExpandBtn.style.display = 'none';
+    }
+  }
+
+  actions.subscribeDesktopFrame?.((frame) => {
+    if (store.getState().activeTab === 'monitor' || local.isFullscreen) {
+      applyFrame(frame);
+    }
+  });
+
   function render(state) {
     if (local.isFullscreen && state.activeTab !== 'monitor') {
       exitFullscreen();
@@ -1081,19 +1062,9 @@ export function createMonitorView({ store, actions }) {
     }
     const unlocked = Boolean(state.monitorUnlocked);
 
-    // Update frame image cleanly without resetting DOM
-    const frame = state.desktopFrame;
-    if (frame && frame.jpegBase64 && frame.ts !== local.lastFrameTs) {
-      local.lastFrameTs = frame.ts;
-      imgEl.src = `data:image/jpeg;base64,${frame.jpegBase64}`;
-      imgEl.style.display = 'block';
-      emptyOverlay.style.display = 'none';
-      resBadge.textContent = `${frame.width || '?'}×${frame.height || '?'}`;
-    } else if (!frame) {
-      imgEl.style.display = 'none';
-      emptyOverlay.style.display = 'flex';
-      resBadge.textContent = state.bridge?.online ? '' : '桌面离线';
-    }
+    // Update frame image cleanly via decoupled frame channel
+    const frame = actions.getLatestDesktopFrame?.() || null;
+    applyFrame(frame);
 
     // Real Server Lease Lock button
     clear(lockBtn);
@@ -1325,13 +1296,38 @@ export function createPipWidget({ store, actions }) {
       actions.syncDesktopStream();
       showToast(`浮窗已切换到${next.label}`, { duration: 1000 });
       try {
-        const snap = await api.desktopSnapshot({ maxWidth: 960, quality: 58, screenId: next.id });
-        if (snap?.jpegBase64) store.setState({ desktopFrame: snap });
+        const snap = await api.desktopSnapshot({ maxWidth: 1280, quality: 82, screenId: next.id });
+        if (snap?.jpegBase64) actions.pushDesktopFrame?.(snap);
       } catch {
         // stream will deliver
       }
     },
   });
+
+  let pipCaptureBusy = false;
+  const pipCaptureBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'pip-capture-btn',
+      title: '截屏问 AI',
+      'aria-label': '截屏问 AI',
+      onClick: async (ev) => {
+        ev.stopPropagation();
+        if (pipCaptureBusy) return;
+        pipCaptureBusy = true;
+        pipCaptureBtn.disabled = true;
+        try {
+          await actions.captureDesktopToChat?.();
+        } finally {
+          pipCaptureBusy = false;
+          pipCaptureBtn.disabled = false;
+        }
+      },
+    },
+    createIcon('camera', 12),
+    el('span', { text: '问 AI' })
+  );
 
   const expandBtn = el(
     'button',
@@ -1375,7 +1371,15 @@ export function createPipWidget({ store, actions }) {
       el('span', { className: 'status-dot is-pulse' }),
       el('span', { text: '画中画', style: { whiteSpace: 'nowrap' } })
     ),
-    el('div', { className: 'row-gap', style: { gap: '3px', flexShrink: '0' } }, pipScreenBtn, sizeBtn, expandBtn, closeBtn)
+    el(
+      'div',
+      { className: 'row-gap', style: { gap: '3px', flexShrink: '0' } },
+      pipScreenBtn,
+      sizeBtn,
+      pipCaptureBtn,
+      expandBtn,
+      closeBtn
+    )
   );
 
   const tlHandle = el('div', {
@@ -1538,6 +1542,22 @@ export function createPipWidget({ store, actions }) {
     }
   });
 
+  function applyPipFrame(frame) {
+    if (frame && frame.jpegBase64 && frame.ts !== lastTs) {
+      lastTs = frame.ts;
+      img.src = `data:image/jpeg;base64,${frame.jpegBase64}`;
+      img.style.display = 'block';
+      placeholder.style.display = 'none';
+    }
+  }
+
+  actions.subscribeDesktopFrame?.((frame) => {
+    const st = store.getState();
+    if (st.pipOpen && st.activeTab !== 'monitor') {
+      applyPipFrame(frame);
+    }
+  });
+
   function render(state) {
     const visible = Boolean(state.pipOpen && state.activeTab !== 'monitor');
     widget.style.display = visible ? 'block' : 'none';
@@ -1553,13 +1573,7 @@ export function createPipWidget({ store, actions }) {
       pipScreenBtn.style.display = 'none';
     }
 
-    const frame = state.desktopFrame;
-    if (frame && frame.jpegBase64 && frame.ts !== lastTs) {
-      lastTs = frame.ts;
-      img.src = `data:image/jpeg;base64,${frame.jpegBase64}`;
-      img.style.display = 'block';
-      placeholder.style.display = 'none';
-    }
+    applyPipFrame(actions.getLatestDesktopFrame?.() || null);
   }
 
   return { root: widget, render };

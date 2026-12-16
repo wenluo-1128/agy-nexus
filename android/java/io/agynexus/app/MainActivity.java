@@ -7,19 +7,21 @@ import android.app.DownloadManager;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Insets;
+import android.media.AudioFormat;
+import android.media.AudioRecord;
+import android.media.MediaRecorder;
 import android.net.Uri;
 import android.net.http.SslError;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.SystemClock;
-import android.speech.RecognitionListener;
-import android.speech.RecognizerIntent;
-import android.speech.SpeechRecognizer;
+import android.util.Base64;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.ViewGroup;
@@ -49,11 +51,15 @@ import android.window.OnBackInvokedDispatcher;
 
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.io.UnsupportedEncodingException;
 import java.net.URLDecoder;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -62,7 +68,7 @@ public class MainActivity extends Activity {
     private static final String APP_URL = AppConfig.APP_URL;
     private static final String ALLOWED_SCHEME = "https";
     private static final String ALLOWED_HOST = AppConfig.ALLOWED_HOST;
-    private static final String APP_VERSION = "1.3.0";
+    private static final String APP_VERSION = "1.4.1";
 
     private static final int COLOR_LIGHT_BG = 0xFFF7F5F0;
     private static final int COLOR_DARK_BG = 0xFF141413;
@@ -70,8 +76,12 @@ public class MainActivity extends Activity {
     private static final int REQUEST_CODE_FILE_CHOOSER = 1001;
     private static final int REQUEST_CODE_AUDIO_PERMISSION = 1002;
     private static final int REQUEST_CODE_STORAGE_PERMISSION = 1003;
-    private static final int REQUEST_CODE_VOICE_INPUT = 1004;
     private static final int REQUEST_CODE_VOICE_PERMISSION = 1005;
+    private static final int REQUEST_CODE_NOTIF_PERMISSION = 1006;
+
+    private static final int VOICE_SAMPLE_RATE = 16000;
+    private static final long VOICE_MAX_DURATION_MS = 90_000L;
+    private static final long VOICE_RMS_INTERVAL_MS = 40L;
 
     private static final long DOUBLE_BACK_EXIT_MS = 2000L;
     private static final String STATE_DARK_THEME = "agy_dark_theme";
@@ -87,10 +97,14 @@ public class MainActivity extends Activity {
     private PermissionRequest pendingPermissionRequest;
     private PendingDownload pendingDownload;
     private OnBackInvokedCallback backInvokedCallback;
-    private SpeechRecognizer speechRecognizer;
+    private final Object voiceRecordLock = new Object();
+    private AudioRecord voiceAudioRecord;
+    private Thread voiceRecordThread;
+    private volatile boolean voiceRecordingActive = false;
+    private volatile boolean voiceRecordingCancelled = false;
+    private final AtomicReference<String> pendingVoiceAudioBase64 = new AtomicReference<>("");
     private boolean pendingVoiceAfterPerm = false;
-    private boolean voiceSessionStarted = false;
-    private String latestPartialVoice = "";
+    private long voiceRecordStartedMs = 0L;
     private long lastRmsSentMs = 0L;
 
     private boolean isDarkTheme = false;
@@ -99,8 +113,13 @@ public class MainActivity extends Activity {
 
     private volatile boolean showingOfflinePage = false;
     private volatile boolean trustedOriginActive = false;
+    private volatile boolean hasLoadedTrustedPage = false;
+    private volatile boolean mainFrameErrorOccurred = false;
+    private volatile boolean authActive = false;
+    private volatile boolean monitorServiceStarted = false;
     private volatile String currentPageUrl = "";
     private volatile boolean isImmersiveFullscreen = false;
+    private final AtomicReference<String> pendingOpenConversationId = new AtomicReference<>("");
 
     private static final class PendingDownload {
         final String url;
@@ -123,6 +142,11 @@ public class MainActivity extends Activity {
         if (savedInstanceState != null) {
             isDarkTheme = savedInstanceState.getBoolean(STATE_DARK_THEME, false);
         }
+
+        AgyNotificationHelper.ensureChannels(this);
+        SharedPreferences monitorPrefs = getSharedPreferences(AgyMonitorService.PREFS_NAME, MODE_PRIVATE);
+        authActive = monitorPrefs.getBoolean(AgyMonitorService.KEY_AUTH_ACTIVE, false);
+        extractConversationIdFromIntent(getIntent());
 
         rootContainer = new FrameLayout(this);
         rootContainer.setLayoutParams(new FrameLayout.LayoutParams(
@@ -152,14 +176,18 @@ public class MainActivity extends Activity {
             String restoredUrl = webView.getUrl();
             if (isAllowedUrl(restoredUrl)) {
                 showingOfflinePage = false;
+                mainFrameErrorOccurred = false;
                 currentPageUrl = restoredUrl;
                 trustedOriginActive = true;
+                hasLoadedTrustedPage = true;
             } else {
                 loadAppUrl();
             }
         } else {
             loadAppUrl();
         }
+
+        maybeRequestNotificationPermission(false);
     }
 
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
@@ -340,6 +368,7 @@ public class MainActivity extends Activity {
 
     private void loadAppUrl() {
         showingOfflinePage = false;
+        mainFrameErrorOccurred = false;
         currentPageUrl = APP_URL;
         trustedOriginActive = true;
         if (webView != null) {
@@ -353,6 +382,7 @@ public class MainActivity extends Activity {
         }
         showingOfflinePage = true;
         trustedOriginActive = false;
+        hasLoadedTrustedPage = false;
         currentPageUrl = "";
         clearHistoryAfterRecovery = true;
         if (webView != null) {
@@ -530,20 +560,6 @@ public class MainActivity extends Activity {
     @SuppressWarnings("deprecation")
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQUEST_CODE_VOICE_INPUT) {
-            if (resultCode == RESULT_OK && data != null) {
-                ArrayList<String> matches = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
-                if (matches != null && !matches.isEmpty()) {
-                    String text = matches.get(0);
-                    if (text != null && !text.trim().isEmpty()) {
-                        deliverVoiceResult(text.trim());
-                        return;
-                    }
-                }
-            }
-            deliverVoiceError("");
-            return;
-        }
         if (requestCode != REQUEST_CODE_FILE_CHOOSER) {
             return;
         }
@@ -601,15 +617,13 @@ public class MainActivity extends Activity {
             boolean shouldLaunch = pendingVoiceAfterPerm;
             pendingVoiceAfterPerm = false;
             if (granted && shouldLaunch) {
-                launchNativeVoiceInput();
+                startNativeAudioRecording();
             } else {
                 deliverVoiceError("需要麦克风权限才能使用语音输入");
             }
         } else if (requestCode == REQUEST_CODE_STORAGE_PERMISSION) {
             PendingDownload task = pendingDownload;
             pendingDownload = null;
-        pendingVoiceAfterPerm = false;
-        destroySpeechRecognizer();
             if (task != null) {
                 if (granted) {
                     Uri uri = Uri.parse(task.url);
@@ -624,20 +638,52 @@ public class MainActivity extends Activity {
                     Toast.makeText(this, "需要存储权限才能保存下载文件", Toast.LENGTH_SHORT).show();
                 }
             }
+        } else if (requestCode == REQUEST_CODE_NOTIF_PERMISSION) {
+            // Permission result recorded by OS; refusal does not block normal app usage
         }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        extractConversationIdFromIntent(intent);
+        dispatchPendingConversationIfReady();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        if (monitorServiceStarted) {
+            monitorServiceStarted = false;
+            stopMonitorServiceGracefully();
+        }
         if (webView != null) {
             webView.onResume();
+            webView.resumeTimers();
+        }
+        if (isTrustedLiveWebView()) {
+            notifyJsAppResume();
+            dispatchPendingConversationIfReady();
         }
     }
 
     @Override
     protected void onPause() {
         CookieManager.getInstance().flush();
+        notifyJsAppPause();
+        SharedPreferences monitorPrefs = getSharedPreferences(AgyMonitorService.PREFS_NAME, MODE_PRIVATE);
+        boolean shouldMonitor = authActive || monitorPrefs.getBoolean(AgyMonitorService.KEY_AUTH_ACTIVE, false);
+        if (shouldMonitor) {
+            try {
+                Intent serviceIntent = new Intent(this, AgyMonitorService.class);
+                serviceIntent.setAction(AgyMonitorService.ACTION_START_OR_UPDATE);
+                startForegroundService(serviceIntent);
+                monitorServiceStarted = true;
+            } catch (IllegalStateException | SecurityException ignored) {
+                monitorServiceStarted = false;
+            }
+        }
         if (webView != null) {
             webView.onPause();
         }
@@ -675,7 +721,7 @@ public class MainActivity extends Activity {
         }
         pendingDownload = null;
         pendingVoiceAfterPerm = false;
-        destroySpeechRecognizer();
+        stopAndDiscardVoiceRecorder();
 
         if (webView != null) {
             if (rootContainer != null) {
@@ -753,7 +799,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public boolean hasInlineVoice() {
-            return isTrustedSnapshot() && SpeechRecognizer.isRecognitionAvailable(MainActivity.this);
+            return isTrustedSnapshot();
         }
 
         @JavascriptInterface
@@ -765,7 +811,7 @@ public class MainActivity extends Activity {
                 if (!isTrustedLiveWebView()) {
                     return;
                 }
-                launchNativeVoiceInput();
+                startNativeAudioRecording();
             });
         }
 
@@ -778,19 +824,12 @@ public class MainActivity extends Activity {
                 if (!isTrustedLiveWebView()) {
                     return;
                 }
-                if (speechRecognizer != null) {
+                if (voiceRecordingActive) {
                     deliverVoiceState("recognizing");
-                    try {
-                        speechRecognizer.stopListening();
-                    } catch (RuntimeException ignored) {
-                        String fallback = latestPartialVoice;
-                        destroySpeechRecognizer();
-                        if (fallback != null && !fallback.isEmpty()) {
-                            deliverVoiceResult(fallback);
-                        } else {
-                            deliverVoiceState("idle");
-                        }
-                    }
+                    voiceRecordingCancelled = false;
+                    voiceRecordingActive = false;
+                } else {
+                    deliverVoiceState("idle");
                 }
             });
         }
@@ -801,18 +840,188 @@ public class MainActivity extends Activity {
                 return;
             }
             runOnUiThread(() -> {
-                voiceSessionStarted = false;
-                latestPartialVoice = "";
-                destroySpeechRecognizer();
+                stopAndDiscardVoiceRecorder();
                 if (isTrustedLiveWebView()) {
                     deliverVoiceState("idle");
                 }
             });
         }
+
+        @JavascriptInterface
+        public String consumeLastVoiceAudioBase64() {
+            if (!isTrustedSnapshot()) {
+                return "";
+            }
+            String audio = pendingVoiceAudioBase64.getAndSet("");
+            return audio == null ? "" : audio;
+        }
+
+        @JavascriptInterface
+        public void notifyTaskCompleted(
+                String eventId,
+                String conversationId,
+                String title,
+                String summary
+        ) {
+            if (!isTrustedSnapshot()) {
+                return;
+            }
+            AgyNotificationHelper.showTaskCompletedNotification(
+                    MainActivity.this,
+                    eventId,
+                    conversationId,
+                    title,
+                    summary
+            );
+        }
+
+        @JavascriptInterface
+        public void setAuthState(boolean authenticated, int activeRemoteTasks, long latestSeq) {
+            if (!isTrustedSnapshot()) {
+                return;
+            }
+            authActive = authenticated;
+            SharedPreferences prefs = getSharedPreferences(AgyMonitorService.PREFS_NAME, MODE_PRIVATE);
+            if (authenticated) {
+                long existingSeq = Math.max(0L, prefs.getLong(AgyMonitorService.KEY_LATEST_SEQ, 0L));
+                long nextSeq = latestSeq > 0L ? Math.max(existingSeq, latestSeq) : existingSeq;
+                prefs.edit()
+                        .putBoolean(AgyMonitorService.KEY_AUTH_ACTIVE, true)
+                        .putInt(AgyMonitorService.KEY_ACTIVE_TASKS, Math.max(0, activeRemoteTasks))
+                        .putLong(AgyMonitorService.KEY_LATEST_SEQ, nextSeq)
+                        .apply();
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        maybeRequestNotificationPermission(false);
+                    }
+                });
+            } else {
+                prefs.edit()
+                        .putBoolean(AgyMonitorService.KEY_AUTH_ACTIVE, false)
+                        .putInt(AgyMonitorService.KEY_ACTIVE_TASKS, 0)
+                        .putLong(AgyMonitorService.KEY_LATEST_SEQ, 0L)
+                        .apply();
+                monitorServiceStarted = false;
+                stopMonitorServiceGracefully();
+            }
+        }
+
+        @JavascriptInterface
+        public String consumePendingConversationId() {
+            if (!isTrustedSnapshot()) {
+                return "";
+            }
+            String convId = pendingOpenConversationId.getAndSet("");
+            return convId == null ? "" : convId;
+        }
+
+        @JavascriptInterface
+        public void requestNotificationPermission() {
+            if (!isTrustedSnapshot()) {
+                return;
+            }
+            runOnUiThread(() -> {
+                if (!isTrustedLiveWebView()) {
+                    return;
+                }
+                maybeRequestNotificationPermission(true);
+            });
+        }
     }
 
-    @SuppressWarnings("deprecation")
-    private void launchNativeVoiceInput() {
+    private void extractConversationIdFromIntent(Intent intent) {
+        if (intent == null) {
+            return;
+        }
+        String convId = intent.getStringExtra(AgyNotificationHelper.EXTRA_CONVERSATION_ID);
+        if (convId != null && !convId.trim().isEmpty()) {
+            pendingOpenConversationId.set(convId.trim());
+        }
+    }
+
+    private void dispatchPendingConversationIfReady() {
+        final String convId = pendingOpenConversationId.get();
+        if (convId == null || convId.isEmpty() || !hasLoadedTrustedPage) {
+            return;
+        }
+        final String safeArg = JSONObject.quote(convId);
+        runOnUiThread(() -> {
+            if (!isTrustedLiveWebView()) {
+                return;
+            }
+            webView.evaluateJavascript(
+                    "(function(){try{if(typeof window.__agyOpenConversation==='function'){window.__agyOpenConversation("
+                            + safeArg + ");return true;}return false;}catch(e){return false;}})()",
+                    result -> {
+                        if ("true".equals(result)) {
+                            pendingOpenConversationId.compareAndSet(convId, "");
+                        }
+                    }
+            );
+        });
+    }
+
+    private void notifyJsAppPause() {
+        runOnUiThread(() -> {
+            if (!isTrustedLiveWebView()) {
+                return;
+            }
+            webView.evaluateJavascript(
+                    "(function(){try{window.__agyOnAppPause&&window.__agyOnAppPause();}catch(e){}})()",
+                    null
+            );
+        });
+    }
+
+    private void notifyJsAppResume() {
+        runOnUiThread(() -> {
+            if (!isTrustedLiveWebView()) {
+                return;
+            }
+            webView.evaluateJavascript(
+                    "(function(){try{window.__agyOnAppResume&&window.__agyOnAppResume();}catch(e){}})()",
+                    null
+            );
+        });
+    }
+
+    private void maybeRequestNotificationPermission(boolean force) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return;
+        }
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        SharedPreferences prefs = getSharedPreferences(AgyMonitorService.PREFS_NAME, MODE_PRIVATE);
+        if (!force && prefs.getBoolean(AgyMonitorService.KEY_NOTIF_PERM_REQUESTED, false)) {
+            return;
+        }
+        prefs.edit().putBoolean(AgyMonitorService.KEY_NOTIF_PERM_REQUESTED, true).apply();
+        requestPermissions(
+                new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                REQUEST_CODE_NOTIF_PERMISSION
+        );
+    }
+
+    private void stopMonitorServiceGracefully() {
+        Intent stopIntent = new Intent(this, AgyMonitorService.class);
+        stopIntent.setAction(AgyMonitorService.ACTION_STOP);
+        try {
+            startService(stopIntent);
+        } catch (IllegalStateException | SecurityException ignored) {
+            try {
+                stopService(new Intent(this, AgyMonitorService.class));
+            } catch (RuntimeException ignoredStop) {
+                // ignore
+            }
+        }
+    }
+
+    private void startNativeAudioRecording() {
         if (isFinishing() || isDestroyed()) {
             return;
         }
@@ -826,175 +1035,207 @@ public class MainActivity extends Activity {
             return;
         }
 
-        Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN");
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "zh-CN");
-        intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
-        intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
-        intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
-        intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "请说话，识别后自动填入 AGY");
+        stopAndDiscardVoiceRecorder();
+        pendingVoiceAudioBase64.set("");
 
-        // Prefer headless native SpeechRecognizer so AGY renders its own studio Voice Sheet
-        if (SpeechRecognizer.isRecognitionAvailable(this)) {
-            startInlineSpeechRecognizer(intent);
+        int minBuf = AudioRecord.getMinBufferSize(
+                VOICE_SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+        );
+        if (minBuf <= 0) {
+            minBuf = 4096;
+        }
+        int bufSize = Math.max(minBuf * 2, 4096);
+
+        AudioRecord recorder = createInitializedAudioRecord(bufSize);
+        if (recorder == null) {
+            deliverVoiceError("麦克风初始化失败，请确认未被其他应用占用");
             return;
         }
 
         try {
-            deliverVoiceState("idle");
-            startActivityForResult(intent, REQUEST_CODE_VOICE_INPUT);
-        } catch (ActivityNotFoundException | SecurityException ignored) {
-            deliverVoiceError("手机未安装系统语音识别服务，请直接点击键盘上的麦克风图标语音输入");
+            recorder.startRecording();
+        } catch (IllegalStateException e) {
+            try {
+                recorder.release();
+            } catch (RuntimeException ignored) {
+                // ignore
+            }
+            deliverVoiceError("无法启动手机麦克风录音，请重试");
+            return;
         }
+
+        synchronized (voiceRecordLock) {
+            voiceAudioRecord = recorder;
+        }
+        voiceRecordingCancelled = false;
+        voiceRecordingActive = true;
+        voiceRecordStartedMs = SystemClock.elapsedRealtime();
+        lastRmsSentMs = 0L;
+        deliverVoiceState("listening");
+
+        Thread worker = new Thread(() -> runVoiceCaptureLoop(recorder), "agy-voice-rec");
+        worker.setDaemon(true);
+        voiceRecordThread = worker;
+        worker.start();
     }
 
-    @SuppressWarnings("deprecation")
-    private void startInlineSpeechRecognizer(Intent intent) {
-        destroySpeechRecognizer();
-        voiceSessionStarted = false;
-        latestPartialVoice = "";
-        lastRmsSentMs = 0L;
-        try {
-            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
-            speechRecognizer.setRecognitionListener(new RecognitionListener() {
-                @Override
-                public void onReadyForSpeech(Bundle params) {
-                    voiceSessionStarted = true;
-                    deliverVoiceState("listening");
-                }
-
-                @Override
-                public void onBeginningOfSpeech() {
-                    voiceSessionStarted = true;
-                }
-
-                @Override
-                public void onRmsChanged(float rmsdB) {
-                    long now = SystemClock.elapsedRealtime();
-                    if (now - lastRmsSentMs < 55L) {
-                        return;
-                    }
-                    lastRmsSentMs = now;
-                    float normalized = (rmsdB + 2.0f) / 12.0f;
-                    if (normalized < 0.08f) {
-                        normalized = 0.08f;
-                    } else if (normalized > 1.0f) {
-                        normalized = 1.0f;
-                    }
-                    deliverVoiceRms(normalized);
-                }
-
-                @Override
-                public void onBufferReceived(byte[] buffer) {}
-
-                @Override
-                public void onEndOfSpeech() {
-                    deliverVoiceState("recognizing");
-                }
-
-                @Override
-                public void onError(int error) {
-                    boolean hadStarted = voiceSessionStarted;
-                    String fallbackPartial = latestPartialVoice;
-                    voiceSessionStarted = false;
-                    latestPartialVoice = "";
-                    destroySpeechRecognizer();
-
-                    if ((error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
-                            && fallbackPartial != null && !fallbackPartial.trim().isEmpty()) {
-                        deliverVoiceResult(fallbackPartial.trim());
-                        return;
-                    }
-
-                    // If headless service refused to start on a restricted ROM, fall back gracefully to Activity
-                    if (!hadStarted && (error == SpeechRecognizer.ERROR_CLIENT
-                            || error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS)) {
-                        try {
-                            deliverVoiceState("idle");
-                            startActivityForResult(intent, REQUEST_CODE_VOICE_INPUT);
-                            return;
-                        } catch (ActivityNotFoundException | SecurityException ignored) {
-                            // fall through to error message
-                        }
-                    }
-
-                    String msg;
-                    switch (error) {
-                        case SpeechRecognizer.ERROR_AUDIO:
-                            msg = "麦克风录音异常，请重试";
-                            break;
-                        case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS:
-                            msg = "缺少麦克风权限，请在系统设置中开启";
-                            break;
-                        case SpeechRecognizer.ERROR_NETWORK:
-                        case SpeechRecognizer.ERROR_NETWORK_TIMEOUT:
-                            msg = "系统语音服务网络超时，可使用键盘语音听写";
-                            break;
-                        case SpeechRecognizer.ERROR_NO_MATCH:
-                        case SpeechRecognizer.ERROR_SPEECH_TIMEOUT:
-                            msg = "没有识别到语音，请靠近麦克风重试";
-                            break;
-                        case SpeechRecognizer.ERROR_RECOGNIZER_BUSY:
-                            msg = "语音引擎正忙，请稍候再试";
-                            break;
-                        default:
-                            msg = "系统语音识别暂不可用，可使用键盘语音听写";
-                            break;
-                    }
-                    deliverVoiceError(msg);
-                }
-
-                @Override
-                public void onResults(Bundle results) {
-                    String fallbackPartial = latestPartialVoice;
-                    voiceSessionStarted = false;
-                    latestPartialVoice = "";
-                    destroySpeechRecognizer();
-
-                    ArrayList<String> matches = results != null
-                            ? results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                            : null;
-                    String best = (matches != null && !matches.isEmpty() && matches.get(0) != null)
-                            ? matches.get(0).trim()
-                            : "";
-                    if (best.isEmpty() && fallbackPartial != null) {
-                        best = fallbackPartial.trim();
-                    }
-                    if (!best.isEmpty()) {
-                        deliverVoiceResult(best);
-                    } else {
-                        deliverVoiceError("没有识别到语音，请重试");
-                    }
-                }
-
-                @Override
-                public void onPartialResults(Bundle partialResults) {
-                    ArrayList<String> matches = partialResults != null
-                            ? partialResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                            : null;
-                    if (matches != null && !matches.isEmpty() && matches.get(0) != null) {
-                        String text = matches.get(0).trim();
-                        if (!text.isEmpty()) {
-                            latestPartialVoice = text;
-                            deliverVoicePartial(text);
-                        }
-                    }
-                }
-
-                @Override
-                public void onEvent(int eventType, Bundle params) {}
-            });
-            deliverVoiceState("listening");
-            speechRecognizer.startListening(intent);
-        } catch (RuntimeException e) {
-            destroySpeechRecognizer();
+    private AudioRecord createInitializedAudioRecord(int bufSize) {
+        int[] sources = new int[]{
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                MediaRecorder.AudioSource.MIC
+        };
+        for (int source : sources) {
+            AudioRecord candidate = null;
             try {
-                deliverVoiceState("idle");
-                startActivityForResult(intent, REQUEST_CODE_VOICE_INPUT);
-            } catch (ActivityNotFoundException | SecurityException ignored) {
-                deliverVoiceError("手机语音引擎启动失败，请直接点击键盘上的麦克风图标语音输入");
+                candidate = new AudioRecord(
+                        source,
+                        VOICE_SAMPLE_RATE,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        bufSize
+                );
+                if (candidate.getState() == AudioRecord.STATE_INITIALIZED) {
+                    return candidate;
+                }
+            } catch (SecurityException | IllegalArgumentException ignored) {
+                // fall through to next source
             }
+            if (candidate != null) {
+                try {
+                    candidate.release();
+                } catch (RuntimeException ignored) {
+                    // ignore
+                }
+            }
+        }
+        return null;
+    }
+
+    private void runVoiceCaptureLoop(AudioRecord recorder) {
+        ByteArrayOutputStream pcmOut = new ByteArrayOutputStream(32768);
+        short[] frame = new short[640]; // 40ms @ 16kHz -> smooth 25fps RMS metering
+        byte[] byteBuf = new byte[frame.length * 2];
+
+        try {
+            while (voiceRecordingActive && !voiceRecordingCancelled && !Thread.currentThread().isInterrupted()) {
+                int read = recorder.read(frame, 0, frame.length);
+                if (read > 0) {
+                    double sumSq = 0.0;
+                    for (int i = 0; i < read; i++) {
+                        short s = frame[i];
+                        sumSq += (double) s * (double) s;
+                        byteBuf[i * 2] = (byte) (s & 0xff);
+                        byteBuf[i * 2 + 1] = (byte) ((s >>> 8) & 0xff);
+                    }
+                    pcmOut.write(byteBuf, 0, read * 2);
+
+                    long now = SystemClock.elapsedRealtime();
+                    if (now - lastRmsSentMs >= VOICE_RMS_INTERVAL_MS) {
+                        lastRmsSentMs = now;
+                        double rmsNorm = Math.sqrt(sumSq / read) / 32768.0;
+                        float boosted = (float) Math.pow(Math.min(1.0, rmsNorm * 6.5), 0.72);
+                        float level = Math.max(0.10f, Math.min(1.0f, boosted));
+                        deliverVoiceRms(level);
+                    }
+                } else if (read < 0) {
+                    break;
+                }
+
+                if (SystemClock.elapsedRealtime() - voiceRecordStartedMs >= VOICE_MAX_DURATION_MS) {
+                    voiceRecordingActive = false;
+                    deliverVoiceState("recognizing");
+                    break;
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // exit cleanly
+        } finally {
+            synchronized (voiceRecordLock) {
+                if (voiceAudioRecord == recorder) {
+                    voiceAudioRecord = null;
+                }
+            }
+            try {
+                if (recorder.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                    recorder.stop();
+                }
+            } catch (IllegalStateException ignored) {
+                // ignore
+            }
+            try {
+                recorder.release();
+            } catch (RuntimeException ignored) {
+                // ignore
+            }
+        }
+
+        if (voiceRecordingCancelled) {
+            return;
+        }
+        byte[] pcmBytes = pcmOut.toByteArray();
+        if (pcmBytes.length == 0) {
+            deliverVoiceError("未采集到声音，请靠近麦克风重试");
+            return;
+        }
+        long durationMs = Math.max(0L, SystemClock.elapsedRealtime() - voiceRecordStartedMs);
+        byte[] wavBytes = buildWavBytes(pcmBytes, VOICE_SAMPLE_RATE);
+        String b64 = Base64.encodeToString(wavBytes, Base64.NO_WRAP);
+        pendingVoiceAudioBase64.set(b64);
+        deliverVoiceAudioReady("audio/wav", durationMs);
+    }
+
+    private static byte[] buildWavBytes(byte[] pcmData, int sampleRate) {
+        int totalAudioLen = pcmData.length;
+        int totalDataLen = totalAudioLen + 36;
+        int byteRate = sampleRate * 2;
+        byte[] out = new byte[44 + totalAudioLen];
+        ByteBuffer header = ByteBuffer.wrap(out, 0, 44).order(ByteOrder.LITTLE_ENDIAN);
+        header.put(new byte[]{'R', 'I', 'F', 'F'});
+        header.putInt(totalDataLen);
+        header.put(new byte[]{'W', 'A', 'V', 'E'});
+        header.put(new byte[]{'f', 'm', 't', ' '});
+        header.putInt(16);
+        header.putShort((short) 1); // PCM
+        header.putShort((short) 1); // mono
+        header.putInt(sampleRate);
+        header.putInt(byteRate);
+        header.putShort((short) 2);
+        header.putShort((short) 16);
+        header.put(new byte[]{'d', 'a', 't', 'a'});
+        header.putInt(totalAudioLen);
+        System.arraycopy(pcmData, 0, out, 44, totalAudioLen);
+        return out;
+    }
+
+    private void stopAndDiscardVoiceRecorder() {
+        voiceRecordingCancelled = true;
+        voiceRecordingActive = false;
+        pendingVoiceAudioBase64.set("");
+        AudioRecord rec;
+        synchronized (voiceRecordLock) {
+            rec = voiceAudioRecord;
+            voiceAudioRecord = null;
+        }
+        if (rec != null) {
+            try {
+                if (rec.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                    rec.stop();
+                }
+            } catch (IllegalStateException ignored) {
+                // ignore
+            }
+            try {
+                rec.release();
+            } catch (RuntimeException ignored) {
+                // ignore
+            }
+        }
+        Thread t = voiceRecordThread;
+        voiceRecordThread = null;
+        if (t != null && t.isAlive()) {
+            t.interrupt();
         }
     }
 
@@ -1062,22 +1303,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void destroySpeechRecognizer() {
-        if (speechRecognizer != null) {
-            try {
-                speechRecognizer.cancel();
-            } catch (RuntimeException ignored) {
-                // ignore
-            }
-            try {
-                speechRecognizer.destroy();
-            } catch (RuntimeException ignored) {
-                // ignore
-            }
-            speechRecognizer = null;
-        }
-    }
-
     private void deliverVoiceState(String stateName) {
         final String safeArg = JSONObject.quote(stateName == null ? "idle" : stateName);
         runOnUiThread(() -> {
@@ -1099,6 +1324,20 @@ public class MainActivity extends Activity {
             }
             webView.evaluateJavascript(
                     "(function(){try{window.__agyVoiceRms&&window.__agyVoiceRms(" + safeNum + ");}catch(e){}})()",
+                    null
+            );
+        });
+    }
+
+    private void deliverVoiceAudioReady(String mimeType, long durationMs) {
+        final String safeMime = JSONObject.quote(mimeType == null ? "audio/wav" : mimeType);
+        runOnUiThread(() -> {
+            if (!isTrustedLiveWebView()) {
+                return;
+            }
+            webView.evaluateJavascript(
+                    "(function(){try{window.__agyVoiceAudioReady&&window.__agyVoiceAudioReady("
+                            + safeMime + "," + durationMs + ");}catch(e){}})()",
                     null
             );
         });
@@ -1183,6 +1422,7 @@ public class MainActivity extends Activity {
         public void onPageStarted(WebView view, String url, Bitmap favicon) {
             super.onPageStarted(view, url, favicon);
             if (!showingOfflinePage) {
+                mainFrameErrorOccurred = false;
                 currentPageUrl = url != null ? url : "";
                 trustedOriginActive = isAllowedUrl(currentPageUrl);
             }
@@ -1194,6 +1434,10 @@ public class MainActivity extends Activity {
             if (!showingOfflinePage) {
                 currentPageUrl = url != null ? url : "";
                 trustedOriginActive = isAllowedUrl(currentPageUrl);
+                if (trustedOriginActive && !mainFrameErrorOccurred) {
+                    hasLoadedTrustedPage = true;
+                    dispatchPendingConversationIfReady();
+                }
                 if (trustedOriginActive && clearHistoryAfterRecovery) {
                     view.clearHistory();
                     clearHistoryAfterRecovery = false;
@@ -1218,7 +1462,12 @@ public class MainActivity extends Activity {
                 WebResourceError error
         ) {
             if (request != null && request.isForMainFrame()) {
-                showOfflinePage("当前网络信号较弱或暂时离线，请检查网络连接后重试。");
+                if (hasLoadedTrustedPage) {
+                    notifyJsAppResume();
+                } else {
+                    mainFrameErrorOccurred = true;
+                    showOfflinePage("当前网络信号较弱或暂时离线，请检查网络连接后重试。");
+                }
             }
         }
 
@@ -1236,6 +1485,8 @@ public class MainActivity extends Activity {
             if (view != webView) {
                 return false;
             }
+            hasLoadedTrustedPage = false;
+            mainFrameErrorOccurred = false;
             if (rootContainer != null) {
                 rootContainer.removeView(webView);
             }

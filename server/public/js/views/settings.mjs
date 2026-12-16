@@ -42,6 +42,14 @@ function formatQuotaLabel(q) {
 export function openSettingsDrawer({ store, actions }) {
   let secData = null;
   let appInfoData = null;
+  let voiceData = null;
+  let voiceDraft = {
+    enabled: true,
+    baseUrl: '',
+    model: '',
+    apiKey: '',
+  };
+  let voiceBusy = false;
   let totpDraft = null; // { secret, otpauthUrl }
   let loadingSec = true;
   let securityExpanded = false;
@@ -52,7 +60,11 @@ export function openSettingsDrawer({ store, actions }) {
   async function loadDrawerData() {
     loadingSec = true;
     render();
-    const [secRes, infoRes] = await Promise.allSettled([api.securityStatus(), api.appInfo()]);
+    const [secRes, infoRes, voiceRes] = await Promise.allSettled([
+      api.securityStatus(),
+      api.appInfo(),
+      api.getVoiceConfig(),
+    ]);
     if (secRes.status === 'fulfilled') {
       secData = secRes.value;
     } else {
@@ -60,6 +72,19 @@ export function openSettingsDrawer({ store, actions }) {
     }
     if (infoRes.status === 'fulfilled') {
       appInfoData = infoRes.value;
+    }
+    if (voiceRes.status === 'fulfilled' && voiceRes.value) {
+      voiceData = voiceRes.value;
+      voiceDraft.enabled = voiceData.enabled !== false;
+      voiceDraft.baseUrl = String(voiceData.baseUrl || '');
+      voiceDraft.model = String(voiceData.model || '');
+      voiceDraft.apiKey = '';
+      store.setState({
+        voiceConfig: {
+          configured: Boolean(voiceData.configured),
+          enabled: voiceData.enabled !== false,
+        },
+      });
     }
     loadingSec = false;
     render();
@@ -201,7 +226,169 @@ export function openSettingsDrawer({ store, actions }) {
       )
     );
 
-    // 4. Mobile App & PWA Install
+    // 4. AI Voice Polish Configuration
+    const voiceConfigured = Boolean(voiceData?.configured);
+    const baseUrlInput = el('input', {
+      type: 'url',
+      className: 'input',
+      value: voiceDraft.baseUrl,
+      placeholder: 'https://api.openai.com/v1',
+      onInput: () => {
+        voiceDraft.baseUrl = baseUrlInput.value;
+      },
+    });
+    const voiceModelInput = el('input', {
+      type: 'text',
+      className: 'input',
+      value: voiceDraft.model,
+      placeholder: 'gpt-4o-mini',
+      onInput: () => {
+        voiceDraft.model = voiceModelInput.value;
+      },
+    });
+    const voiceKeyInput = el('input', {
+      type: 'password',
+      className: 'input',
+      autocomplete: 'off',
+      value: voiceDraft.apiKey,
+      placeholder: voiceConfigured ? '已安全加密保存（留空则保持不变）' : '填入 OpenAI 兼容 API Key 后启用',
+      onInput: () => {
+        voiceDraft.apiKey = voiceKeyInput.value;
+      },
+    });
+
+    body.appendChild(el('div', { className: 'settings-group-label', text: '语音识别与润色' }));
+    body.appendChild(
+      el(
+        'section',
+        { className: 'card col-gap' },
+        el(
+          'div',
+          { className: 'row-between' },
+          el(
+            'div',
+            { className: 'row-gap', style: { gap: '6px' } },
+            createIcon('refine', 15),
+            el('strong', { style: { fontSize: '14px' }, text: '语音 AI 润色优化' })
+          ),
+          el('span', {
+            className: voiceConfigured ? 'mini-tag is-live' : 'mini-tag is-warn',
+            text: voiceConfigured ? '已就绪' : '未配置 API Key',
+          })
+        ),
+        el(
+          'div',
+          { className: 'row-between' },
+          el(
+            'div',
+            { className: 'col-gap', style: { gap: '2px' } },
+            el('span', { style: { fontSize: '13.5px', fontWeight: '540' }, text: '自动润色语音' }),
+            el('span', { className: 'muted-sm', text: '语音识别结束后自动去口癖并修正标点' })
+          ),
+          el(
+            'div',
+            { className: 'seg-group' },
+            el('button', {
+              type: 'button',
+              className: voiceDraft.enabled ? 'seg-btn is-active' : 'seg-btn',
+              text: '开启',
+              onClick: () => {
+                voiceDraft.enabled = true;
+                render();
+              },
+            }),
+            el('button', {
+              type: 'button',
+              className: !voiceDraft.enabled ? 'seg-btn is-active' : 'seg-btn',
+              text: '关闭',
+              onClick: () => {
+                voiceDraft.enabled = false;
+                render();
+              },
+            })
+          )
+        ),
+        el('div', { className: 'field' }, el('span', { className: 'field-label', text: 'Base URL' }), baseUrlInput),
+        el('div', { className: 'field' }, el('span', { className: 'field-label', text: 'Model' }), voiceModelInput),
+        el('div', { className: 'field' }, el('span', { className: 'field-label', text: 'API Key' }), voiceKeyInput),
+        el(
+          'div',
+          { className: 'row-gap', style: { justifyContent: 'flex-end', flexWrap: 'wrap' } },
+          voiceConfigured
+            ? el('button', {
+                type: 'button',
+                className: 'btn btn-danger-soft btn-sm',
+                disabled: voiceBusy,
+                text: '清除 Key',
+                onClick: async () => {
+                  voiceBusy = true;
+                  render();
+                  try {
+                    const res = await api.saveVoiceConfig({
+                      enabled: voiceDraft.enabled,
+                      baseUrl: voiceDraft.baseUrl.trim(),
+                      model: voiceDraft.model.trim(),
+                      clearApiKey: true,
+                      clearKey: true,
+                      apiKey: '',
+                    });
+                    voiceData = res?.config || res || { ...voiceData, configured: false };
+                    voiceDraft.apiKey = '';
+                    store.setState({
+                      voiceConfig: {
+                        configured: Boolean(voiceData?.configured),
+                        enabled: Boolean(voiceDraft.enabled),
+                      },
+                    });
+                    showToast('已清除 API Key', { type: 'success' });
+                  } catch (err) {
+                    showToast(err?.message || '清除失败', { type: 'error' });
+                  } finally {
+                    voiceBusy = false;
+                    render();
+                  }
+                },
+              })
+            : null,
+          el('button', {
+            type: 'button',
+            className: 'btn btn-primary btn-sm',
+            disabled: voiceBusy,
+            text: voiceBusy ? '保存中…' : '保存设置',
+            onClick: async () => {
+              voiceBusy = true;
+              render();
+              try {
+                const payload = {
+                  enabled: Boolean(voiceDraft.enabled),
+                  baseUrl: voiceDraft.baseUrl.trim(),
+                  model: voiceDraft.model.trim(),
+                };
+                const nextKey = voiceDraft.apiKey.trim();
+                if (nextKey) payload.apiKey = nextKey;
+                const res = await api.saveVoiceConfig(payload);
+                voiceData = res?.config || res || voiceData;
+                voiceDraft.apiKey = '';
+                store.setState({
+                  voiceConfig: {
+                    configured: Boolean(voiceData?.configured),
+                    enabled: Boolean(voiceDraft.enabled),
+                  },
+                });
+                showToast('语音润色设置已保存', { type: 'success' });
+              } catch (err) {
+                showToast(err?.message || '保存设置失败', { type: 'error' });
+              } finally {
+                voiceBusy = false;
+                render();
+              }
+            },
+          })
+        )
+      )
+    );
+
+    // 5. Mobile App & PWA Install
     body.appendChild(el('div', { className: 'settings-group-label', text: '移动客户端' }));
     const installChildren = [];
 

@@ -99,7 +99,7 @@ test('PWA manifest, service worker, index.html, and PNG/SVG icons exist and are 
   assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 2);
 
   const swCode = fs.readFileSync(swPath, 'utf8');
-  assert.ok(swCode.includes('agy-nexus-shell-v7'), 'sw.js must use cache version agy-nexus-shell-v7');
+  assert.ok(swCode.includes('agy-nexus-shell-v9'), 'sw.js must use cache version agy-nexus-shell-v9');
   assert.ok(swCode.includes("'/api/'"), 'sw.js must bypass /api/ routes');
   assert.ok(swCode.includes("'/ws/'"), 'sw.js must bypass /ws/ routes');
   assert.ok(swCode.includes('SHELL_ASSET_SET.has(url.pathname)'), 'sw.js must strictly whitelist SHELL_ASSETS');
@@ -138,6 +138,20 @@ test('frontend visual craft, security hygiene, and native bridge contracts hold 
 
   const domCode = fs.readFileSync(path.join(publicJsDir, 'dom.mjs'), 'utf8');
   assert.ok(domCode.includes('export function createBrandMark'), 'dom.mjs must export createBrandMark');
+  assert.ok(domCode.includes('stop:'), 'dom.mjs must define geometric stop icon');
+  assert.ok(domCode.includes('refine:'), 'dom.mjs must define geometric refine icon');
+  assert.ok(domCode.includes('bell:'), 'dom.mjs must define geometric bell icon');
+  assert.equal(/['"]spark['"]/.test(domCode), false, 'dom.mjs must never define spark icon');
+
+  const apiCode = fs.readFileSync(path.join(publicJsDir, 'api.mjs'), 'utf8');
+  assert.ok(apiCode.includes('stopConversation'), 'api.mjs must expose stopConversation');
+  assert.ok(apiCode.includes('translateThinking'), 'api.mjs must expose translateThinking');
+  assert.ok(apiCode.includes('getVoiceConfig'), 'api.mjs must expose getVoiceConfig');
+  assert.ok(apiCode.includes('saveVoiceConfig'), 'api.mjs must expose saveVoiceConfig');
+  assert.ok(apiCode.includes('polishVoice'), 'api.mjs must expose polishVoice');
+  assert.ok(apiCode.includes('transcribeVoice'), 'api.mjs must expose transcribeVoice');
+  assert.ok(apiCode.includes('getPendingNotifications'), 'api.mjs must expose getPendingNotifications');
+  assert.ok(apiCode.includes('ensureConnected'), 'NexusSocket must expose ensureConnected');
 
   const loginCode = fs.readFileSync(path.join(publicJsDir, 'views', 'login.mjs'), 'utf8');
   assert.equal(loginCode.includes("value: 'admin'"), false, 'login.mjs must not prefill username');
@@ -151,19 +165,33 @@ test('frontend visual craft, security hygiene, and native bridge contracts hold 
   assert.ok(monitorCode.includes('imgEl.getBoundingClientRect'), 'monitor.mjs must map clicks against zoomed image rect');
   assert.ok(monitorCode.includes('pip-resize-handle'), 'monitor.mjs must provide corner resize handles for PiP');
   assert.ok(monitorCode.includes('monitorScreenId'), 'monitor.mjs must support multi-monitor screen switching');
+  assert.ok(monitorCode.includes('pip-capture-btn'), 'monitor.mjs must provide PiP capture-to-AI button');
+  assert.ok(monitorCode.includes('subscribeDesktopFrame'), 'monitor.mjs must subscribe to decoupled desktop frame bus');
+  assert.equal(monitorCode.includes('desktopFrame'), false, 'monitor.mjs must not read/write global desktopFrame store state');
 
   const chatCode = fs.readFileSync(path.join(publicJsDir, 'views', 'chat.mjs'), 'utf8');
   assert.ok(chatCode.includes('window.__agyVoiceResult'), 'chat.mjs must expose native voice result hook');
   assert.ok(chatCode.includes('window.__agyVoiceRms'), 'chat.mjs must expose live voice waveform RMS hook');
+  assert.ok(chatCode.includes('window.__agyVoiceAudioReady'), 'chat.mjs must expose native voice audio handoff hook');
   assert.ok(chatCode.includes('AgyNative.startVoiceInput'), 'chat.mjs must invoke native Android voice bridge');
   assert.ok(chatCode.includes('openImageLightbox'), 'chat.mjs must provide image preview lightbox');
   assert.ok(chatCode.includes('chat-timeline-stage'), 'chat.mjs must anchor scroll pill inside chat-timeline-stage');
   assert.ok(chatCode.includes('groupModelsByFamily'), 'chat.mjs must group models with inline effort selector');
+  assert.ok(chatCode.includes('voice-circle-btn'), 'chat.mjs must render compact Figure-3 circular voice-circle-btn');
+  assert.equal(chatCode.includes('voice-sheet-backdrop'), false, 'chat.mjs must not render full-screen voice backdrop');
+  assert.ok(chatCode.includes('stopCurrentConversation'), 'chat.mjs must support stopping active generation');
+  assert.ok(chatCode.includes('loadOlderMessages'), 'chat.mjs must support paginated older message loading');
+  assert.ok(chatCode.includes('translateThinking'), 'chat.mjs must support retrying thinking translation');
+  assert.ok(chatCode.includes('polishVoice'), 'chat.mjs must integrate AI voice polish');
   assert.equal(chatCode.includes("'image/svg+xml'"), false, 'chat.mjs must never preview SVG via raster img');
 
   const filesCode = fs.readFileSync(path.join(publicJsDir, 'views', 'files.mjs'), 'utf8');
   assert.ok(filesCode.includes('SAFE_RASTER_IMAGE_MIMES'), 'files.mjs must enforce strict raster image MIME whitelist');
   assert.equal(filesCode.includes('image/svg+xml'), false, 'files.mjs must never whitelist image/svg+xml');
+
+  const settingsCode = fs.readFileSync(path.join(publicJsDir, 'views', 'settings.mjs'), 'utf8');
+  assert.ok(settingsCode.includes('getVoiceConfig'), 'settings.mjs must load voice AI polish config');
+  assert.ok(settingsCode.includes('saveVoiceConfig'), 'settings.mjs must save voice AI polish config');
 
   const appCode = fs.readFileSync(path.join(publicJsDir, 'app.mjs'), 'utf8');
   assert.ok(appCode.includes("event === 'desktop.locked'"), 'app.mjs must handle desktop.locked event');
@@ -172,9 +200,23 @@ test('frontend visual craft, security hygiene, and native bridge contracts hold 
   assert.ok(appCode.includes('AgyNative?.setTheme'), 'app.mjs must sync theme to AgyNative bridge');
   assert.ok(appCode.includes('conversations: []'), 'forceSignedOut must wipe conversations');
   assert.ok(appCode.includes('fleets: []'), 'forceSignedOut must wipe fleets');
+  assert.ok(appCode.includes('subscribeDesktopFrame'), 'app.mjs must expose subscribeDesktopFrame');
+  assert.ok(appCode.includes('convDetailCache'), 'app.mjs must maintain SWR LRU conversation cache');
+  assert.ok(appCode.includes('window.__agyOnAppResume'), 'app.mjs must expose __agyOnAppResume');
+  assert.ok(appCode.includes('window.__agyOnAppPause'), 'app.mjs must expose __agyOnAppPause');
+  assert.ok(appCode.includes('window.__agyOpenConversation'), 'app.mjs must expose __agyOpenConversation');
+  assert.ok(appCode.includes('notifyTaskCompleted'), 'app.mjs must bridge task.completed to AgyNative');
+  assert.ok(appCode.includes('consumePendingConversationId'), 'app.mjs must consume pending notification conversationId');
+  assert.ok(appCode.includes('setAuthState'), 'app.mjs must sync auth state to AgyNative');
+  assert.equal(appCode.includes('desktopFrame:'), false, 'app.mjs must not store desktopFrame in global reactive store');
 
   const componentsCss = fs.readFileSync(path.join(publicDir, 'css', 'components.css'), 'utf8');
   assert.ok(componentsCss.includes('.conv-row.is-active::before'), 'Active conversation row must render terracotta bookmark bar');
+  assert.ok(componentsCss.includes('content-visibility: auto'), 'components.css must enable content-visibility: auto for list & timeline');
+  assert.ok(componentsCss.includes('.voice-circle-btn.is-recording'), 'components.css must style Figure-3 red recording voice-circle-btn');
+  assert.ok(componentsCss.includes('.voice-polish-bar'), 'components.css must style voice-polish-bar');
+  assert.ok(componentsCss.includes('.pip-capture-btn'), 'components.css must style pip-capture-btn');
+  assert.ok(componentsCss.includes('.send-circle-btn.is-stop'), 'components.css must style stop button');
   assert.equal(componentsCss.includes('rgba(191, 54, 62'), false, 'components.css must use semantic danger tokens');
   assert.equal(componentsCss.includes('rgba(37, 122, 82'), false, 'components.css must use semantic live tokens');
   assert.equal(componentsCss.includes('rgba(242, 92, 105'), false, 'components.css must not hardcode danger rgba');

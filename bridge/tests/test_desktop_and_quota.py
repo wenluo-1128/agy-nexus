@@ -89,6 +89,37 @@ class DesktopAndQuotaTests(unittest.IsolatedAsyncioTestCase):
         img = Image.open(io.BytesIO(raw))
         self.assertEqual(img.size, (960, 540))
 
+    def test_desktop_snapshot_uses_444_subsampling_for_high_quality_and_caps_2560(self) -> None:
+        def _sof0_sampling_factors(jpeg_bytes: bytes) -> list[int]:
+            idx = 0
+            while idx + 4 < len(jpeg_bytes):
+                if jpeg_bytes[idx] != 0xFF:
+                    idx += 1
+                    continue
+                marker = jpeg_bytes[idx + 1]
+                if marker == 0xD8 or marker == 0x00:
+                    idx += 2
+                    continue
+                if marker in (0xC0, 0xC2):
+                    comp_count = jpeg_bytes[idx + 9]
+                    return [jpeg_bytes[idx + 10 + i * 3 + 1] for i in range(comp_count)]
+                seg_len = int.from_bytes(jpeg_bytes[idx + 2 : idx + 4], "big")
+                idx += 2 + seg_len
+            return []
+
+        screen = FakeScreenBackend(2880, 1620)
+        ctrl = DesktopController(screen_backend=screen, input_backend=SpyInputBackend())
+
+        hi = ctrl.snapshot(max_width=2560, quality=88)
+        self.assertEqual(hi["width"], 2560)
+        self.assertEqual(hi["height"], 1440)
+        hi_factors = _sof0_sampling_factors(base64.b64decode(hi["jpegBase64"]))
+        self.assertEqual(hi_factors, [0x11, 0x11, 0x11], f"Expected 4:4:4 sampling for HD quality, got {hi_factors}")
+
+        lo = ctrl.snapshot(max_width=960, quality=60)
+        lo_factors = _sof0_sampling_factors(base64.b64decode(lo["jpegBase64"]))
+        self.assertNotEqual(lo_factors, [0x11, 0x11, 0x11])
+
     def test_desktop_control_normalized_and_relative_actions(self) -> None:
         spy = SpyInputBackend(1920, 1080)
         ctrl = DesktopController(screen_backend=FakeScreenBackend(), input_backend=spy)
@@ -367,6 +398,14 @@ class DesktopAndQuotaTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(move_evt[1], 0)
         self.assertAlmostEqual(move_evt[1], -1920 + int(0.5 * 1919), delta=1)
         self.assertAlmostEqual(move_evt[2], -280 + int(0.5 * 1079), delta=1)
+
+        # Scroll with explicit screenId="1" after snapshot on "0" must still map onto Monitor 2
+        ctrl.snapshot(max_width=960, quality=60, screen_id="0")
+        spy.events.clear()
+        ctrl.control({"action": "scroll", "x": 0.5, "y": 0.5, "dx": 0, "dy": -3, "screenId": "1"})
+        self.assertEqual(spy.events[0][0], "move_abs")
+        self.assertLess(spy.events[0][1], 0)
+        self.assertEqual(spy.events[1], ("scroll", 0, -3))
 
 
 if __name__ == "__main__":

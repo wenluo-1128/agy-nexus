@@ -8,19 +8,19 @@
 ## 核心特性 / Features
 
 - **原生接入 Antigravity 桌面端（非 CLI）**
-  - 通过本地官方 Sidecar / Python 桥接对接桌面端 `ConversationService` 与 `agentapi`，手机端发送指令、切换模型、上传图片，PC 桌面端会实时同步同一会话与产物。
-  - 实时读取完整对话记录、Execution Spine 工具执行链折叠、`thought-translator` 思考过程双语对照，并自动折叠上下文压缩节点与内部回调杂讯。
+  - 通过本地官方 Sidecar / Python 桥接对接桌面端 `ConversationService` 与 `agentapi`，手机端发送指令、随时点击红色停止键打断生成（Win32 快捷键秒停 + 高优中断回退）、切换模型、上传图片，PC 桌面端会实时同步同一会话与产物。
+  - 实时增量读取长对话（LRU 字节偏移 `seek` + 向前分页按需加载 + 20 会话 SWR 缓存），支持后台异步强制简体中文翻译思考过程，并自动折叠上下文压缩节点与内部回调杂讯。
 - **大规模多智能体「军团 / Fleet」与作战室**
   - 内置预设研究/全栈/审校小队或自定义并发 Agent，一键批量派生、同步状态、全局广播、作战室一键切人、总结官一键汇总。
-- **多屏幕桌面「监工」与自由缩放浮窗**
-  - 按需低功耗抓屏与直连触控：支持 **多显示器切换**（主屏 / 副屏 / 全部屏幕，兼容负坐标扩展屏）。
-  - **沉浸全屏模式**：一键铺满全屏（Android 客户端自动切换沉浸横屏），支持双指捏合最高 `3×` 放大、单指拖拽、可收起半透明悬浮控制栏、悬浮键盘输入、常用快捷键与 **「截屏问 AI」**。
-  - **可调大小悬浮画中画（PiP）**：切回聊天时桌面小窗常驻，支持四角无级拖拽缩放与一键切换小/中/大尺寸。
-- **「纸 · 墨 · 朱印 · 机芯」无 AI 味极简设计**
-  - 默认暖陶纸（`#F7F5F0`）+ 徕卡炭黑（`#141413`）暗黑模式，聊天记录图片缩略图与大图灯箱预览、模型按家族收拢 + 行内思考强度一键选择。
-- **原生 Android 客户端（零 Gradle 离线构建）**
-  - 不依赖联网下载 Gradle：本地直接使用 JDK 21 + Android SDK 35 编译签名 APK。
-  - 接入 Android 系统原生无界面 `SpeechRecognizer` + 实时音量波形录音浮层（国内网络可用），支持沉浸横屏、文件上传/下载与单域安全沙箱校验。
+- **超清 4:4:4 多屏幕桌面「监工」与全会话画中画**
+  - JPEG Quality `>= 75` 自动启用 **4:4:4 无损色度采样**，最高支持 **2560p / q95 原画**：提供 `1280p / 1600p / 1920p / 2560p` 四档画质，默认 `1600p / q84`，支持 **多显示器切换**（主屏 / 副屏 / 全部屏幕，兼容负坐标扩展屏）。
+  - **全会话悬浮画中画（PiP）+ 截屏问 AI**：每个会话顶栏均可一键开关桌面画中画（支持四角无级缩放），浮窗标题栏内置 **「问 AI」** 按钮，点击自动抓取 `1920p / q90` 高清桌面截屏并直插当前会话输入框。
+  - **沉浸全屏模式**：一键铺满全屏（Android 客户端自动切换沉浸横屏与 `1920p` 超清流），支持双指捏合最高 `3×` 放大、单指拖拽、可收起半透明悬浮控制栏与快捷键。
+- **实时动态声波语音输入 + 本地免费 Whisper 转写 + 可选 AI 润色**
+  - 极简圆形语音按钮位于发送按钮左侧：开始录音切换为红色圆形 3 竖杠动态声波（原生 25fps `AudioRecord` PCM RMS / 浏览器 `AnalyserNode` 真实音量实时驱动），无任何弹窗或屏幕遮罩。
+  - 基于本地桥接 `faster-whisper` (`base` CPU `int8`) 实现零 API Key 免费中文语音识别，并可选接任意 OpenAI 兼容接口进行口语顺滑润色（AES-256-GCM 加密落盘，支持一键撤销）。
+- **原生 Android 客户端（零 Gradle 离线构建 + 系统栏任务完成通知）**
+  - 不依赖联网下载 Gradle：本地直接使用 JDK 21 + Android SDK 35 编译签名 APK；支持纯静默 `AudioRecord` 采音、切后台保活与任务完成系统任务栏 Heads-Up 弹窗通知，点击通知直达对应会话。
 - **纵深安全加固**
   - `scrypt` 密码哈希 + 防爆破限流、AES-256-GCM 加密 TOTP 二次验证 + 90 秒防重放、`SameSite=Strict` 会话 + `jti` 主动吊销、Origin / `Sec-Fetch-Site` / Content-Type CSRF 拦截。
   - 双层 10 分钟桌面触控租约锁 + 危险系统快捷键拦截（`Win+R`、`Alt+F4`、`Ctrl+Alt+Del` 等）+ 工作区文件沙箱与敏感文件名拦截。
@@ -92,10 +92,10 @@ npm start
 
 ### 2. 配置本地 Windows 桥接 (`bridge/`)
 
-> 环境要求：Windows 上已运行 Antigravity 桌面端，Python >= 3.10，依赖 `websockets`、`pillow`。
+> 环境要求：Windows 上已运行 Antigravity 桌面端，Python >= 3.10，依赖 `websockets`、`pillow`、`faster-whisper`（本地免费语音识别）。
 
 ```powershell
-pip install websockets pillow
+pip install websockets pillow faster-whisper
 ```
 
 将 `bridge/bridge-config.example.json` 复制到本机 Antigravity 数据目录的 `sidecar_data\agy-nexus\bridge-config.json`（或通过环境变量 `AGY_BRIDGE_CONFIG` 指定），填入你的真实域名与 `bridgeToken`：
@@ -128,7 +128,7 @@ $env:AGY_APP_URL = "https://agy.yourdomain.com/"
 python android/build_apk.py
 ```
 
-编译完成后将生成 `android/dist/AGY-v1.3.0.apk`，放到服务端 `dist/` 目录后即可在「工作台设置 → 移动客户端」登录后下载。
+编译完成后将生成 `android/dist/AGY-v1.4.1.apk`，放到服务端 `dist/` 目录后即可在「工作台设置 → 移动客户端」登录后下载。
 
 ---
 

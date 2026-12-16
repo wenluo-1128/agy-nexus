@@ -32,12 +32,12 @@ class AntigravityApiTests(unittest.IsolatedAsyncioTestCase):
 
     def test_decode_file_uri_windows_and_unicode(self) -> None:
         self.assertEqual(
-            decode_file_uri("file:///c%3A/projects/demo"),
-            "c:/projects/demo",
+            decode_file_uri("file:///c%3A/workspace/demo"),
+            "c:/workspace/demo",
         )
         self.assertEqual(
-            decode_file_uri("file:///c%3A/projects/work/%E5%B7%A5%E8%B5%84/%E4%B8%AD%E9%80%9A-v1"),
-            "c:/projects/work/工资/中通-v1",
+            decode_file_uri("file:///c%3A/workspace/projects/%E4%B8%AD%E6%96%87/%E7%A4%BA%E4%BE%8B-v1"),
+            "c:/workspace/projects/中文/示例-v1",
         )
         self.assertEqual(decode_file_uri(""), "")
 
@@ -49,9 +49,9 @@ class AntigravityApiTests(unittest.IsolatedAsyncioTestCase):
                 json.dumps(
                     {
                         "id": "proj-1",
-                        "name": "demo",
+                        "name": "alpha-demo",
                         "projectResources": {
-                            "resources": [{"folderUri": "file:///c%3A/projects/demo"}]
+                            "resources": [{"folderUri": "file:///c%3A/workspace/demo"}]
                         },
                     }
                 ),
@@ -62,12 +62,12 @@ class AntigravityApiTests(unittest.IsolatedAsyncioTestCase):
                 json.dumps(
                     {
                         "id": "proj-2",
-                        "name": "workspace-b",
+                        "name": "beta-demo",
                         "projectResources": {
                             "resources": [
                                 {
                                     "gitFolder": {
-                                        "folderUri": "file:///c%3A/projects/workspace-b",
+                                        "folderUri": "file:///c%3A/workspace/beta-demo",
                                         "defaultBranch": "main",
                                     }
                                 }
@@ -95,9 +95,9 @@ class AntigravityApiTests(unittest.IsolatedAsyncioTestCase):
             ids = [p["id"] for p in projects]
             self.assertEqual(ids, ["proj-1", "proj-2"])
             by_id = {p["id"]: p for p in projects}
-            self.assertEqual(by_id["proj-1"]["folderPath"], "c:/projects/demo")
+            self.assertEqual(by_id["proj-1"]["folderPath"], "c:/workspace/demo")
             self.assertFalse(by_id["proj-1"]["isGit"])
-            self.assertEqual(by_id["proj-2"]["folderPath"], "c:/projects/workspace-b")
+            self.assertEqual(by_id["proj-2"]["folderPath"], "c:/workspace/beta-demo")
             self.assertTrue(by_id["proj-2"]["isGit"])
 
     async def test_conversation_service_headers_endpoint_and_payloads(self) -> None:
@@ -328,6 +328,60 @@ class AntigravityApiTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(AntigravityError) as ctx:
                 await bad_api.send_message("cid-123", "hi")
             self.assertEqual(ctx.exception.code, "UNSAFE_EXECUTABLE")
+
+    async def test_default_command_runner_handles_oserror_cleanly(self) -> None:
+        from unittest.mock import patch
+        from agy_bridge.antigravity_api import _default_command_runner
+
+        async def raise_oserror(*_args, **_kwargs):
+            raise OSError(206, "The filename or extension is too long")
+
+        with patch("asyncio.create_subprocess_exec", side_effect=raise_oserror):
+            rc, out, err = await _default_command_runner(["agentapi", "send-message"], {}, 5.0)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out, "")
+        self.assertIn("too long", err)
+
+    def test_project_registry_caches_with_3s_ttl_and_mtime_invalidation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = Path(tmp)
+            p_file = proj_dir / "p1.json"
+            p_file.write_text(
+                json.dumps({"id": "proj-1", "name": "Alpha"}),
+                encoding="utf-8",
+            )
+            now_val = 100.0
+            registry = ProjectRegistry(proj_dir, ttl_sec=3.0, now_monotonic=lambda: now_val)
+            self.assertEqual([p["name"] for p in registry.list_projects()], ["Alpha"])
+
+            # Within TTL and unchanged mtime/size -> cached
+            from unittest.mock import patch
+
+            with patch.object(Path, "read_text", side_effect=AssertionError("should use cache")):
+                now_val = 102.0
+                self.assertEqual([p["name"] for p in registry.list_projects()], ["Alpha"])
+
+            # File modified -> mtime/size changes -> refreshes immediately even within 3s TTL
+            p_file.write_text(
+                json.dumps({"id": "proj-1", "name": "Beta-Updated"}),
+                encoding="utf-8",
+            )
+            self.assertEqual([p["name"] for p in registry.list_projects()], ["Beta-Updated"])
+
+            # TTL expired (>3s) -> refreshes even if files untouched
+            now_val = 106.0
+            calls = 0
+            orig_read_text = Path.read_text
+
+            def tracked_read(self_path: Path, *args, **kwargs):
+                nonlocal calls
+                if self_path.parent == proj_dir:
+                    calls += 1
+                return orig_read_text(self_path, *args, **kwargs)
+
+            with patch.object(Path, "read_text", tracked_read):
+                self.assertEqual([p["name"] for p in registry.list_projects()], ["Beta-Updated"])
+            self.assertEqual(calls, 1)
 
 
 if __name__ == "__main__":
