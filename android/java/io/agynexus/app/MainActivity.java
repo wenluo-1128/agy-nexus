@@ -3,6 +3,7 @@ package io.agynexus.app;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.DownloadManager;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
@@ -21,6 +22,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.SystemClock;
+import android.text.InputType;
 import android.util.Base64;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
@@ -44,7 +46,9 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
 import android.widget.Toast;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
@@ -65,10 +69,9 @@ import java.util.regex.Pattern;
 
 public class MainActivity extends Activity {
 
-    private static final String APP_URL = AppConfig.APP_URL;
-    private static final String ALLOWED_SCHEME = "https";
-    private static final String ALLOWED_HOST = AppConfig.ALLOWED_HOST;
-    private static final String APP_VERSION = "1.4.1";
+    private static final String ALLOWED_SCHEME = ServerConfigStore.ALLOWED_SCHEME;
+    private static final String APP_VERSION = "1.4.2";
+    private static final String OFFLINE_SETTINGS_ACTION = "agy-settings://server";
 
     private static final int COLOR_LIGHT_BG = 0xFFF7F5F0;
     private static final int COLOR_DARK_BG = 0xFF141413;
@@ -120,6 +123,7 @@ public class MainActivity extends Activity {
     private volatile String currentPageUrl = "";
     private volatile boolean isImmersiveFullscreen = false;
     private final AtomicReference<String> pendingOpenConversationId = new AtomicReference<>("");
+    private volatile ServerConfigStore.ServerTarget activeServer;
 
     private static final class PendingDownload {
         final String url;
@@ -138,6 +142,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+
+        activeServer = ServerConfigStore.getActive(this);
 
         if (savedInstanceState != null) {
             isDarkTheme = savedInstanceState.getBoolean(STATE_DARK_THEME, false);
@@ -367,12 +373,14 @@ public class MainActivity extends Activity {
     }
 
     private void loadAppUrl() {
+        ServerConfigStore.ServerTarget target = activeServer != null ? activeServer : ServerConfigStore.getActive(this);
+        activeServer = target;
         showingOfflinePage = false;
         mainFrameErrorOccurred = false;
-        currentPageUrl = APP_URL;
+        currentPageUrl = target.url;
         trustedOriginActive = true;
         if (webView != null) {
-            webView.loadUrl(APP_URL);
+            webView.loadUrl(target.url);
         }
     }
 
@@ -380,6 +388,7 @@ public class MainActivity extends Activity {
         if (isImmersiveFullscreen) {
             applyImmersiveFullscreen(false, false);
         }
+        ServerConfigStore.ServerTarget target = activeServer != null ? activeServer : ServerConfigStore.getActive(this);
         showingOfflinePage = true;
         trustedOriginActive = false;
         hasLoadedTrustedPage = false;
@@ -388,7 +397,7 @@ public class MainActivity extends Activity {
         if (webView != null) {
             webView.loadDataWithBaseURL(
                     "about:blank",
-                    buildOfflineHtml(isDarkTheme, subtitle),
+                    buildOfflineHtml(isDarkTheme, subtitle, target.url),
                     "text/html",
                     "UTF-8",
                     null
@@ -396,37 +405,81 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static boolean isAllowedOrigin(Uri uri) {
-        if (uri == null) {
-            return false;
+    private void stopMonitorServiceForSwitch() {
+        authActive = false;
+        monitorServiceStarted = false;
+        try {
+            stopService(new Intent(this, AgyMonitorService.class));
+        } catch (RuntimeException ignored) {
+            // ignore
         }
-        String scheme = uri.getScheme();
-        String host = uri.getHost();
-        if (!ALLOWED_SCHEME.equalsIgnoreCase(scheme)) {
-            return false;
-        }
-        if (!ALLOWED_HOST.equalsIgnoreCase(host)) {
-            return false;
-        }
-        int port = uri.getPort();
-        if (port != -1 && port != 443) {
-            return false;
-        }
-        String userInfo = uri.getUserInfo();
-        return userInfo == null || userInfo.isEmpty();
     }
 
-    private static boolean isAllowedUrl(String url) {
-        if (url == null || url.isEmpty()) {
+    private boolean updateServerUrlAndReload(String rawUrl) {
+        ServerConfigStore.ServerTarget saved = ServerConfigStore.save(this, rawUrl);
+        if (saved == null) {
             return false;
         }
-        String lower = url.toLowerCase(Locale.ROOT);
-        String originPrefix = "https://" + ALLOWED_HOST.toLowerCase(Locale.ROOT);
-        if (!lower.equals(originPrefix) && !lower.startsWith(originPrefix + "/")) {
-            return false;
+        activeServer = saved;
+        stopMonitorServiceForSwitch();
+        clearHistoryAfterRecovery = true;
+        loadAppUrl();
+        return true;
+    }
+
+    private void resetServerUrlAndReload() {
+        activeServer = ServerConfigStore.reset(this);
+        stopMonitorServiceForSwitch();
+        clearHistoryAfterRecovery = true;
+        loadAppUrl();
+    }
+
+    private void showServerUrlDialog() {
+        if (isFinishing() || isDestroyed()) {
+            return;
         }
-        Uri uri = Uri.parse(url);
-        return isAllowedOrigin(uri);
+        ServerConfigStore.ServerTarget target = activeServer != null ? activeServer : ServerConfigStore.getActive(this);
+        float density = getResources().getDisplayMetrics().density;
+        int padH = Math.round(20 * density);
+        int padTop = Math.round(12 * density);
+
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setPadding(padH, padTop, padH, 0);
+
+        final EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        input.setSingleLine(true);
+        input.setHint("https://agy.yourdomain.com");
+        input.setText(target.url);
+        input.setSelection(input.getText().length());
+        container.addView(input);
+
+        new AlertDialog.Builder(this)
+                .setTitle("设置服务器域名")
+                .setMessage("请输入你的 AGY Nexus 私有服务器 HTTPS 域名：")
+                .setView(container)
+                .setPositiveButton("保存并连接", (dialog, which) -> {
+                    String entered = input.getText() != null ? input.getText().toString() : "";
+                    if (!updateServerUrlAndReload(entered)) {
+                        Toast.makeText(
+                                MainActivity.this,
+                                "请输入有效的 HTTPS 域名（如 agy.yourdomain.com）",
+                                Toast.LENGTH_LONG
+                        ).show();
+                    }
+                })
+                .setNeutralButton("恢复默认", (dialog, which) -> resetServerUrlAndReload())
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private boolean isAllowedOrigin(Uri uri) {
+        return ServerConfigStore.isAllowedOrigin(activeServer, uri);
+    }
+
+    private boolean isAllowedUrl(String url) {
+        return ServerConfigStore.isAllowedUrl(activeServer, url);
     }
 
     private boolean isTrustedSnapshot() {
@@ -777,6 +830,53 @@ public class MainActivity extends Activity {
                 return "";
             }
             return APP_VERSION;
+        }
+
+        @JavascriptInterface
+        public String getServerUrl() {
+            if (!isTrustedSnapshot()) {
+                return "";
+            }
+            ServerConfigStore.ServerTarget target = activeServer;
+            return target != null ? target.url : ServerConfigStore.getDefaultUrl();
+        }
+
+        @JavascriptInterface
+        public String getDefaultServerUrl() {
+            if (!isTrustedSnapshot()) {
+                return "";
+            }
+            return ServerConfigStore.getDefaultUrl();
+        }
+
+        @JavascriptInterface
+        public boolean setServerUrl(String rawUrl) {
+            if (!isTrustedSnapshot()) {
+                return false;
+            }
+            if (ServerConfigStore.normalize(rawUrl) == null) {
+                return false;
+            }
+            runOnUiThread(() -> {
+                if (!isTrustedLiveWebView()) {
+                    return;
+                }
+                updateServerUrlAndReload(rawUrl);
+            });
+            return true;
+        }
+
+        @JavascriptInterface
+        public void resetServerUrl() {
+            if (!isTrustedSnapshot()) {
+                return;
+            }
+            runOnUiThread(() -> {
+                if (!isTrustedLiveWebView()) {
+                    return;
+                }
+                resetServerUrlAndReload();
+            });
         }
 
         @JavascriptInterface
@@ -1390,6 +1490,11 @@ public class MainActivity extends Activity {
                 return true;
             }
             Uri uri = request.getUrl();
+            String urlStr = uri.toString();
+            if (showingOfflinePage && OFFLINE_SETTINGS_ACTION.equals(urlStr)) {
+                runOnUiThread(MainActivity.this::showServerUrlDialog);
+                return true;
+            }
             String scheme = uri.getScheme();
             if (scheme == null) {
                 return true;
@@ -1645,7 +1750,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static String buildOfflineHtml(boolean dark, String subtitle) {
+    private static String buildOfflineHtml(boolean dark, String subtitle, String currentTargetUrl) {
         String bg = dark ? "#141413" : "#F7F5F0";
         String cardBg = dark ? "#1E1D1B" : "#FFFFFF";
         String border = dark ? "rgba(255,255,255,0.08)" : "rgba(28,25,23,0.08)";
@@ -1653,10 +1758,16 @@ public class MainActivity extends Activity {
         String subColor = dark ? "#A8A29E" : "#57534E";
         String btnBg = dark ? "#F7F5F0" : "#1C1917";
         String btnFg = dark ? "#141413" : "#F7F5F0";
+        String secBtnBg = dark ? "rgba(255,255,255,0.07)" : "rgba(28,25,23,0.06)";
         String safeSub = subtitle == null ? "请检查网络连接后重试。" : subtitle
                 .replace("&", "&amp;")
                 .replace("<", "&lt;")
                 .replace(">", "&gt;");
+        String safeTarget = (currentTargetUrl == null ? "" : currentTargetUrl)
+                .replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+                .replace("\"", "&quot;");
 
         return "<!DOCTYPE html>"
                 + "<html lang=\"zh-CN\"><head>"
@@ -1673,10 +1784,12 @@ public class MainActivity extends Activity {
                 + "box-shadow:0 10px 30px rgba(28,25,23,0.06);}"
                 + ".logo{width:64px;height:64px;margin:0 auto 20px;display:block;}"
                 + "h1{margin:0 0 10px;font-size:20px;font-weight:600;letter-spacing:-0.01em;}"
-                + "p{margin:0 0 26px;font-size:14px;line-height:1.6;color:" + subColor + ";}"
+                + "p{margin:0 0 10px;font-size:14px;line-height:1.6;color:" + subColor + ";}"
+                + ".target{margin:0 0 24px;font-size:12px;color:" + subColor + ";word-break:break-all;font-family:monospace;}"
                 + ".btn{display:inline-flex;align-items:center;justify-content:center;width:100%;height:48px;"
                 + "border-radius:14px;background:" + btnBg + ";color:" + btnFg
                 + ";text-decoration:none;font-size:15px;font-weight:600;letter-spacing:0.01em;}"
+                + ".btn-sec{margin-top:10px;background:" + secBtnBg + ";color:" + titleColor + ";}"
                 + ".btn:active{opacity:0.86;transform:scale(0.99);}"
                 + "</style></head><body>"
                 + "<main class=\"card\">"
@@ -1687,9 +1800,11 @@ public class MainActivity extends Activity {
                 + "</svg>"
                 + "<h1>暂时无法连接到 AGY</h1>"
                 + "<p>" + safeSub + "</p>"
-                + "<a class=\"btn\" href=\"" + APP_URL + "\">重新连接</a>"
+                + "<div class=\"target\">" + safeTarget + "</div>"
+                + "<a class=\"btn\" href=\"" + safeTarget + "\">重新连接</a>"
+                + "<a class=\"btn btn-sec\" href=\"" + OFFLINE_SETTINGS_ACTION + "\">设置服务器域名</a>"
                 + "</main>"
-                + "<script>window.addEventListener('online',function(){window.location.href='" + APP_URL + "';});</script>"
+                + "<script>window.addEventListener('online',function(){window.location.href='" + safeTarget + "';});</script>"
                 + "</body></html>";
     }
 }

@@ -1,7 +1,7 @@
 import { api } from '../api.mjs';
 import { closeOverlay, confirmAction, openOverlay, showToast } from '../components/modal.mjs';
 import { clear, copyToClipboard, createIcon, el } from '../dom.mjs';
-import { formatBytes, formatRelativeTime } from '../state.mjs';
+import { formatBytes, formatRelativeTime, normalizeServerDomainInput } from '../state.mjs';
 
 const AUDIT_LABELS = {
   'login.ok': '登录成功',
@@ -54,6 +54,26 @@ export function openSettingsDrawer({ store, actions }) {
   let loadingSec = true;
   let securityExpanded = false;
   let refreshingQuota = false;
+
+  const nativeBridge = typeof window !== 'undefined' ? window.AgyNative : null;
+  const hasNativeServerConfig = Boolean(
+    nativeBridge &&
+      typeof nativeBridge.getServerUrl === 'function' &&
+      typeof nativeBridge.setServerUrl === 'function'
+  );
+  let serverUrlDraft = '';
+  let defaultServerUrl = '';
+  if (hasNativeServerConfig) {
+    try {
+      serverUrlDraft = String(nativeBridge.getServerUrl() || '');
+      defaultServerUrl =
+        typeof nativeBridge.getDefaultServerUrl === 'function'
+          ? String(nativeBridge.getDefaultServerUrl() || '')
+          : '';
+    } catch {
+      // ignore bridge read failures
+    }
+  }
 
   const body = el('div', { className: 'col-gap' });
 
@@ -131,6 +151,85 @@ export function openSettingsDrawer({ store, actions }) {
         })
       )
     );
+
+    if (hasNativeServerConfig) {
+      const serverInput = el('input', {
+        type: 'url',
+        className: 'input',
+        placeholder: 'https://agy.yourdomain.com',
+        value: serverUrlDraft,
+        autocomplete: 'off',
+        autocapitalize: 'off',
+        spellcheck: 'false',
+        onInput: (e) => {
+          serverUrlDraft = e.target.value;
+        },
+      });
+      const showReset =
+        Boolean(defaultServerUrl) &&
+        serverUrlDraft.trim().replace(/\/+$/, '') !== defaultServerUrl.trim().replace(/\/+$/, '');
+
+      body.appendChild(
+        el(
+          'section',
+          { className: 'card col-gap', style: { gap: '8px' } },
+          el(
+            'div',
+            { className: 'row-between' },
+            el('strong', { style: { fontSize: '13.5px' }, text: '服务器域名' }),
+            el('span', { className: 'muted-sm', text: '仅限 HTTPS' })
+          ),
+          serverInput,
+          el('div', {
+            className: 'muted-sm',
+            text: '填写你自部署的中继服务器域名（如 agy.yourdomain.com），保存后将锁定至该单域沙箱并重新加载。',
+          }),
+          el(
+            'div',
+            { className: 'row-gap', style: { justifyContent: 'flex-end', flexWrap: 'wrap' } },
+            showReset
+              ? el('button', {
+                  type: 'button',
+                  className: 'btn btn-ghost btn-sm',
+                  text: '恢复默认',
+                  onClick: () => {
+                    try {
+                      if (typeof nativeBridge.resetServerUrl === 'function') {
+                        nativeBridge.resetServerUrl();
+                        showToast('正在恢复默认服务器…');
+                      }
+                    } catch {
+                      showToast('恢复默认失败', { type: 'error' });
+                    }
+                  },
+                })
+              : null,
+            el('button', {
+              type: 'button',
+              className: 'btn btn-primary btn-sm',
+              text: '保存并切换',
+              onClick: () => {
+                const check = normalizeServerDomainInput(serverInput.value);
+                if (!check.ok) {
+                  showToast(check.error || '请输入合法的 HTTPS 域名', { type: 'error' });
+                  return;
+                }
+                try {
+                  const accepted = nativeBridge.setServerUrl(check.url);
+                  if (accepted === false) {
+                    showToast('安卓端校验未通过，请检查域名格式', { type: 'error' });
+                    return;
+                  }
+                  showToast(`正在切换到 ${check.host}…`);
+                } catch {
+                  showToast('切换服务器失败', { type: 'error' });
+                }
+              },
+            })
+          )
+        )
+      );
+    }
 
     // 2. Live Quota Gauges
     const quotaItems = st.quotas || [];

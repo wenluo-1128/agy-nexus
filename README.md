@@ -117,18 +117,25 @@ python bridge/main.py
 
 ---
 
-### 3. 可选：编译专属 Android 客户端 (`android/`)
+### 3. Android 客户端安装或自行编译 (`android/`)
+
+#### 方式 A：直接下载通用版 APK（推荐，免编译）
+前往本仓库 **GitHub Releases** 下载最新通用安装包 `AGY-v1.4.2.apk`：
+1. 安装后打开，若默认演示地址提示未连接，点击下方 **「设置服务器域名」** 填入你的 HTTPS 域名（如 `https://agy.yourdomain.com`）保存即可。
+2. 登录后也可随时在右上角 **「工作台设置 → 连接与桌面主机 → 服务器域名」** 中修改或恢复默认，前台与后台通知服务均全程执行严格 HTTPS 单域安全沙箱隔离。
+
+#### 方式 B：自行离线编译（零 Gradle）
 
 > 环境要求：JDK 21、Android SDK (`platforms;android-35` 与 `build-tools;35.0.1`)、Python `pillow`。
 
-通过环境变量注入你自己的服务地址，首次编译会自动在本地 `android/.keystore/`（已被 `.gitignore` 忽略）生成签名密钥并记住：
+通过环境变量注入你自己的默认服务地址，首次编译会自动在本地 `android/.keystore/`（已被 `.gitignore` 忽略）生成签名密钥并记住：
 
 ```powershell
 $env:AGY_APP_URL = "https://agy.yourdomain.com/"
 python android/build_apk.py
 ```
 
-编译完成后将生成 `android/dist/AGY-v1.4.1.apk`，放到服务端 `dist/` 目录后即可在「工作台设置 → 移动客户端」登录后下载。
+编译完成后将生成 `android/dist/AGY-v1.4.2.apk`，放到服务端 `dist/` 目录后即可在「工作台设置 → 移动客户端」登录后下载。
 
 ---
 

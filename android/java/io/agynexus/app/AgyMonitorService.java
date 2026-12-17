@@ -39,9 +39,7 @@ public class AgyMonitorService extends Service {
     public static final String ACTION_START_OR_UPDATE = "io.agynexus.app.action.START_OR_UPDATE";
     public static final String ACTION_STOP = "io.agynexus.app.action.STOP";
 
-    private static final String COOKIE_ORIGIN = AppConfig.APP_URL;
-    private static final String PENDING_URL_PREFIX = AppConfig.APP_URL + "api/notifications/pending?sinceSeq=";
-    private static final String USER_AGENT = "AGYAndroid/1.4.0";
+    private static final String USER_AGENT = "AGYAndroid/1.4.2";
 
     private static final long POLL_INTERVAL_ACTIVE_MS = 4000L;
     private static final long POLL_INTERVAL_IDLE_MS = 15000L;
@@ -222,11 +220,15 @@ public class AgyMonitorService extends Service {
         int activeTasks = Math.max(0, prefs.getInt(KEY_ACTIVE_TASKS, 0));
         boolean receivedEvents = false;
 
+        ServerConfigStore.ServerTarget target = ServerConfigStore.getActive(this);
+
         HttpURLConnection rawConn = null;
         try {
-            URL url = new URL(PENDING_URL_PREFIX + sinceSeq);
+            URL url = new URL(target.url + "api/notifications/pending?sinceSeq=" + sinceSeq);
+            int reqPort = url.getPort() == -1 ? 443 : url.getPort();
             if (!"https".equalsIgnoreCase(url.getProtocol())
-                    || !AppConfig.ALLOWED_HOST.equalsIgnoreCase(url.getHost())) {
+                    || !target.host.equalsIgnoreCase(url.getHost())
+                    || reqPort != target.port) {
                 stopGracefully(0);
                 return;
             }
@@ -247,7 +249,7 @@ public class AgyMonitorService extends Service {
 
             String cookie = null;
             try {
-                cookie = CookieManager.getInstance().getCookie(COOKIE_ORIGIN);
+                cookie = CookieManager.getInstance().getCookie(target.url);
             } catch (RuntimeException ignored) {
                 cookie = null;
             }

@@ -19,6 +19,7 @@ import {
   isRasterImageName,
   mergeFleetsWithConversations,
   mergePaginatedSteps,
+  normalizeServerDomainInput,
   parseUserMessageAttachments,
   pickPrimaryQuota,
 } from '../public/js/state.mjs';
@@ -393,4 +394,41 @@ test('createLruCache evicts least-recently-used entries beyond maxSize and refre
   assert.equal(cache.size(), 1);
   cache.clear();
   assert.equal(cache.size(), 0);
+});
+
+test('normalizeServerDomainInput validates and normalizes HTTPS server domains and rejects unsafe URLs', () => {
+  assert.deepEqual(normalizeServerDomainInput('agy.yourdomain.com'), {
+    ok: true,
+    url: 'https://agy.yourdomain.com/',
+    host: 'agy.yourdomain.com',
+  });
+  assert.deepEqual(normalizeServerDomainInput('https://AGY.YourDomain.com/chat?x=1'), {
+    ok: true,
+    url: 'https://agy.yourdomain.com/',
+    host: 'agy.yourdomain.com',
+  });
+  assert.deepEqual(normalizeServerDomainInput('agy.yourdomain.com:8443'), {
+    ok: true,
+    url: 'https://agy.yourdomain.com:8443/',
+    host: 'agy.yourdomain.com',
+  });
+  assert.deepEqual(normalizeServerDomainInput('https://agy.yourdomain.com:443/'), {
+    ok: true,
+    url: 'https://agy.yourdomain.com/',
+    host: 'agy.yourdomain.com',
+  });
+
+  for (const bad of [
+    '',
+    '   ',
+    'http://agy.yourdomain.com',
+    'javascript:alert(1)',
+    'https://user:pass@agy.yourdomain.com',
+    'agy yourdomain.com',
+    'https://agy.yourdomain.com:99999',
+    'localhost-only',
+  ]) {
+    const res = normalizeServerDomainInput(bad);
+    assert.equal(res.ok, false, `Expected rejection for: ${bad}`);
+  }
 });

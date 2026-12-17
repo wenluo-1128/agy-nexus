@@ -700,6 +700,49 @@ export function getGreetingByHour(hour = new Date().getHours()) {
   return '晚上好，随时开始';
 }
 
+const HOST_LABEL_RE = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$/i;
+
+export function normalizeServerDomainInput(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed || /\s/.test(trimmed)) {
+    return { ok: false, error: '请输入有效的服务器域名' };
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('http://') || lower === 'http:') {
+    return { ok: false, error: '出于安全要求，仅支持 https:// 域名' };
+  }
+  if (/^(?:javascript|data|vbscript|file|about|blob|intent):/i.test(trimmed)) {
+    return { ok: false, error: '仅支持 HTTPS 服务器地址' };
+  }
+  if (trimmed.includes('://') && !lower.startsWith('https://')) {
+    return { ok: false, error: '仅支持 HTTPS 服务器地址' };
+  }
+  const candidate = lower.startsWith('https://') ? trimmed : `https://${trimmed}`;
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return { ok: false, error: '服务器域名格式不正确' };
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    return { ok: false, error: '不支持包含账号信息的 URL' };
+  }
+  const host = String(parsed.hostname || '').toLowerCase();
+  if (!HOST_LABEL_RE.test(host)) {
+    return { ok: false, error: '请输入完整域名（例如 agy.yourdomain.com）' };
+  }
+  const port = parsed.port ? Number(parsed.port) : null;
+  if (port !== null && (!Number.isInteger(port) || port < 1 || port > 65535)) {
+    return { ok: false, error: '端口号必须在 1 到 65535 之间' };
+  }
+  const portSuffix = port && port !== 443 ? `:${port}` : '';
+  return {
+    ok: true,
+    url: `https://${host}${portSuffix}/`,
+    host,
+  };
+}
+
 export function createStore(initialState) {
   let state = { ...initialState };
   const listeners = new Set();
