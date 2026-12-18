@@ -319,8 +319,167 @@ export function parseUserMessageAttachments(rawContent) {
 }
 
 // Groups consecutive GENERIC / tool-only execution steps into collapsible execution spine blocks
-export function groupTimelineItems(steps) {
-  const list = Array.isArray(steps) ? steps : [];
+function hasStepText(step) {
+  return Boolean(step && step.content && String(step.content).trim());
+}
+
+function hasStepThinking(step) {
+  return Boolean(
+    step &&
+      ((step.thinkingZh && String(step.thinkingZh).trim()) ||
+        (step.thinking && String(step.thinking).trim()))
+  );
+}
+
+function stepHasToolError(step, tc = null) {
+  const code = tc ? tc.exitCode ?? step.exitCode : step.exitCode;
+  return typeof code === 'number' && code !== 0;
+}
+
+function makeProcessFoldItem(entries, key) {
+  let thinkingCount = 0;
+  let toolCount = 0;
+  let noteCount = 0;
+  let hasError = false;
+  for (const e of entries) {
+    if (e.kind === 'thinking') thinkingCount += 1;
+    else if (e.kind === 'exec-group') toolCount += e.count || 1;
+    else if (e.kind === 'tool' || e.kind === 'exec') toolCount += 1;
+    else noteCount += 1;
+    if (e.hasError) hasError = true;
+  }
+  return {
+    kind: 'process-fold',
+    key,
+    entries,
+    thinkingCount,
+    toolCount,
+    noteCount,
+    hasError,
+  };
+}
+
+function flushTurnToFoldItems(turnSegment, items) {
+  if (!Array.isArray(turnSegment) || turnSegment.length === 0) return;
+
+  // Expose ONLY the final model prose reply per turn on the main timeline;
+  // all intermediate thinking, tool calls, exec logs, and pre-tool narrations collapse inside process-fold.
+  let lastAssistantProsePos = -1;
+  for (let i = 0; i < turnSegment.length; i += 1) {
+    const s = turnSegment[i];
+    const typeUpper = String(s.type || '').toUpperCase();
+    if (typeUpper !== 'GENERIC' && typeUpper !== 'SYSTEM_MESSAGE' && hasStepText(s)) {
+      lastAssistantProsePos = i;
+    }
+  }
+
+  let processEntries = [];
+  let pendingOps = [];
+  let firstFoldIdx = turnSegment[0]?.stepIndex ?? items.length;
+
+  const flushOpsGroup = () => {
+    if (pendingOps.length === 0) return;
+    const firstKey = pendingOps[0]?.step?.stepIndex ?? processEntries.length;
+    const opCount = pendingOps.length;
+    const hasErr = pendingOps.some((op) => op.hasError);
+    processEntries.push({
+      kind: 'exec-group',
+      key: `pf-ops-${firstKey}-${processEntries.length}-${opCount}`,
+      ops: pendingOps,
+      count: opCount,
+      hasError: hasErr,
+    });
+    pendingOps = [];
+  };
+
+  const pushThinkingEntry = (s, sIdx) => {
+    if (!hasStepThinking(s)) return;
+    flushOpsGroup();
+    processEntries.push({
+      kind: 'thinking',
+      key: `pf-think-${sIdx}`,
+      step: s,
+      hasError: false,
+    });
+  };
+
+  const queueToolOps = (s) => {
+    if (!Array.isArray(s.toolCalls) || s.toolCalls.length === 0) return;
+    s.toolCalls.forEach((tc, tIdx) => {
+      pendingOps.push({
+        kind: 'tool',
+        step: s,
+        tool: tc,
+        toolIdx: tIdx,
+        hasError: stepHasToolError(s, tc),
+      });
+    });
+  };
+
+  const flushFoldBefore = (suffix) => {
+    flushOpsGroup();
+    if (processEntries.length === 0) return;
+    items.push(makeProcessFoldItem(processEntries, `pfold-${firstFoldIdx}-${suffix}`));
+    processEntries = [];
+  };
+
+  for (let i = 0; i < turnSegment.length; i += 1) {
+    const s = turnSegment[i];
+    const sIdx = s.stepIndex ?? i;
+    const typeUpper = String(s.type || '').toUpperCase();
+
+    if (processEntries.length === 0 && pendingOps.length === 0) {
+      firstFoldIdx = sIdx;
+    }
+
+    if (i === lastAssistantProsePos) {
+      pushThinkingEntry(s, sIdx);
+      queueToolOps(s);
+      flushFoldBefore(sIdx);
+      items.push({
+        kind: 'assistant',
+        key: `step-${sIdx}`,
+        step: s,
+        hideProcessDetails: true,
+      });
+      continue;
+    }
+
+    pushThinkingEntry(s, sIdx);
+    if (typeUpper === 'SYSTEM_MESSAGE') {
+      if (hasStepText(s)) {
+        flushOpsGroup();
+        processEntries.push({
+          kind: 'system',
+          key: `pf-sys-${sIdx}`,
+          step: s,
+          hasError: false,
+        });
+      }
+    } else if (typeUpper !== 'GENERIC') {
+      if (hasStepText(s)) {
+        flushOpsGroup();
+        processEntries.push({
+          kind: 'step-note',
+          key: `pf-note-${sIdx}`,
+          step: s,
+          hasError: stepHasToolError(s),
+        });
+      }
+    } else if (hasStepText(s) || !(Array.isArray(s.toolCalls) && s.toolCalls.length > 0)) {
+      pendingOps.push({
+        kind: 'exec',
+        step: s,
+        hasError: stepHasToolError(s),
+      });
+    }
+    queueToolOps(s);
+  }
+
+  flushFoldBefore('tail');
+}
+
+function groupLiveTimelineItems(list) {
   const items = [];
   let execBuffer = [];
 
@@ -385,6 +544,105 @@ export function groupTimelineItems(steps) {
 
   flushExec();
   return items;
+}
+
+export function groupTimelineItems(steps, options = {}) {
+  const list = Array.isArray(steps) ? steps : [];
+  if (options?.foldProcessDetails === false) {
+    return groupLiveTimelineItems(list);
+  }
+
+  const items = [];
+  let turnBuffer = [];
+
+  const flushTurn = () => {
+    if (turnBuffer.length > 0) {
+      flushTurnToFoldItems(turnBuffer, items);
+      turnBuffer = [];
+    }
+  };
+
+  for (const step of list) {
+    if (!step) continue;
+    if (isInternalSystemNoise(step)) continue;
+    const typeUpper = String(step.type || '').toUpperCase();
+    if (typeUpper === 'GENERIC' && !hasStepText(step) && !(step.toolCalls?.length > 0)) {
+      continue;
+    }
+    if (isCompactionCheckpoint(step)) {
+      flushTurn();
+      items.push({ kind: 'checkpoint', key: `ckpt-${step.stepIndex ?? items.length}`, step });
+      continue;
+    }
+    if (isUserStep(step)) {
+      flushTurn();
+      items.push({ kind: 'user', key: `step-${step.stepIndex ?? items.length}`, step });
+      continue;
+    }
+    turnBuffer.push(step);
+  }
+  flushTurn();
+
+  return items;
+}
+
+const MIME_TO_PASTE_EXT = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'image/bmp': 'bmp',
+};
+
+/**
+ * Extracts deduplicated File objects from ClipboardData and assigns unique timestamped names
+ * to unnamed or generic screenshot blobs (e.g. `image.png`).
+ */
+export function extractClipboardFiles(clipboardData, { now = new Date() } = {}) {
+  if (!clipboardData) return [];
+  const rawFiles = [];
+  const seen = new Set();
+
+  const addCandidate = (file) => {
+    if (!file || typeof file.size !== 'number') return;
+    const sig = `${file.name || ''}|${file.size}|${file.type || ''}`;
+    if (seen.has(sig)) return;
+    seen.add(sig);
+    rawFiles.push(file);
+  };
+
+  if (clipboardData.items && typeof clipboardData.items.length === 'number') {
+    for (let i = 0; i < clipboardData.items.length; i += 1) {
+      const item = clipboardData.items[i];
+      if (item && item.kind === 'file' && typeof item.getAsFile === 'function') {
+        addCandidate(item.getAsFile());
+      }
+    }
+  }
+  if (clipboardData.files && typeof clipboardData.files.length === 'number') {
+    for (let i = 0; i < clipboardData.files.length; i += 1) {
+      addCandidate(clipboardData.files[i]);
+    }
+  }
+
+  if (rawFiles.length === 0) return [];
+
+  const pad = (n) => String(n).padStart(2, '0');
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+
+  return rawFiles.map((file, idx) => {
+    const cleanName = String(file.name || '').trim();
+    const mime = String(file.type || '').toLowerCase();
+    const needsUniqueImageName =
+      !cleanName || cleanName.toLowerCase() === 'image.png' || cleanName.toLowerCase() === 'blob';
+    if (needsUniqueImageName && typeof File !== 'undefined') {
+      const ext = MIME_TO_PASTE_EXT[mime] || (mime.startsWith('image/') ? 'png' : 'bin');
+      const nextName = `paste-${stamp}-${idx + 1}.${ext}`;
+      return new File([file], nextName, { type: file.type || 'application/octet-stream' });
+    }
+    return file;
+  });
 }
 
 // Removes optimistic pending messages once matching user steps appear in synced transcript

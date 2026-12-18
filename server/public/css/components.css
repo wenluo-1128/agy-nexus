@@ -1196,6 +1196,22 @@
   gap: 4px;
 }
 
+.process-fold-subbox {
+  border-left: 1.5px solid var(--border-subtle);
+  margin: 2px 0 4px 10px;
+  padding-left: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.process-fold-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  padding-top: 2px;
+}
+
 .exec-step-head {
   width: 100%;
   padding: 4px 6px;
@@ -1471,6 +1487,11 @@
 
 .composer-card:focus-within {
   border-color: var(--border-strong);
+}
+
+.composer-card.is-drop-active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
 .composer-attachments {
@@ -1921,6 +1942,7 @@
   resize: none;
   min-height: 26px;
   max-height: 150px;
+  overflow-y: auto;
   padding: 2px 0;
   font-size: 15px;
   line-height: 1.5;
@@ -2863,19 +2885,66 @@
   border-bottom-right-radius: 2px;
 }
 
+.pip-lock-btn {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-secondary);
+  font-size: 11px;
+  font-weight: 580;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.pip-lock-btn.is-unlocked {
+  background: var(--accent-soft);
+  border-color: var(--border-accent);
+  color: var(--accent);
+}
+
 .pip-stage {
+  position: relative;
   aspect-ratio: 16 / 9;
   background: var(--viewport-bg);
   display: flex;
   align-items: center;
   justify-content: center;
   overflow: hidden;
+  user-select: none;
+}
+
+.pip-stage.is-unlocked {
+  cursor: crosshair;
 }
 
 .pip-stage img {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
+  display: block;
+}
+
+.pip-stage canvas,
+.pip-stage video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.p2p-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--live-soft);
+  color: var(--live);
+  border: 1px solid var(--live-border, var(--border-subtle));
 }
 
 /* Drawer / Sheet / Modal Header & Body */

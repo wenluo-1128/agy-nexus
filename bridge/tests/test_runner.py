@@ -393,6 +393,22 @@ class RunnerAndConfigTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(runner.dispatcher.desktop_stream_state.max_width, 1600)
             self.assertEqual(runner.dispatcher.desktop_stream_state.quality, 84)
 
+            res_30 = await runner.dispatcher.handle_rpc(
+                "hd-30",
+                "desktop.stream",
+                {"enabled": False, "fps": 30},
+            )
+            self.assertTrue(res_30["ok"])
+            self.assertEqual(runner.dispatcher.desktop_stream_state.fps, 30.0)
+
+            res_hi = await runner.dispatcher.handle_rpc(
+                "hd-60",
+                "desktop.stream",
+                {"enabled": False, "fps": 120},
+            )
+            self.assertTrue(res_hi["ok"])
+            self.assertEqual(runner.dispatcher.desktop_stream_state.fps, 60.0)
+
     async def test_runner_enforces_wss_sanitizes_log_url_disarms_on_reset_and_caps_concurrency(self) -> None:
         from agy_bridge.runner import sanitize_url_for_log, validate_relay_ws_url
 
@@ -615,7 +631,7 @@ class RunnerAndConfigTests(unittest.IsolatedAsyncioTestCase):
         from agy_bridge.conversation_stopper import ConversationStopper
         from agy_bridge.thought_translator import AsyncThoughtTranslator
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             root = Path(tmp)
             proj_dir = root / "projects"
             proj_dir.mkdir()
@@ -659,6 +675,8 @@ class RunnerAndConfigTests(unittest.IsolatedAsyncioTestCase):
             fleet = FleetOrchestrator(conv_client, agent_api, reader)
             desktop = _FakeDesktop()
 
+            translate_calls: list[bytes | None] = []
+
             def fake_translate_http(
                 url: str,
                 method: str,
@@ -667,6 +685,7 @@ class RunnerAndConfigTests(unittest.IsolatedAsyncioTestCase):
                 timeout: float,
                 bypass_proxy: bool,
             ) -> tuple[int, str]:
+                translate_calls.append(data)
                 return 200, json.dumps([["正在执行最终验证测试。"]])
 
             translator = AsyncThoughtTranslator(
@@ -703,6 +722,7 @@ class RunnerAndConfigTests(unittest.IsolatedAsyncioTestCase):
             got_zh_delta = asyncio.Event()
             got_stop_res = asyncio.Event()
             got_tr_res = asyncio.Event()
+            calls_before_explicit_translate: list[int] = []
             received: list[dict] = []
 
             async def relay_handler(ws) -> None:
@@ -722,12 +742,24 @@ class RunnerAndConfigTests(unittest.IsolatedAsyncioTestCase):
                             )
                         )
                     elif msg.get("type") == "rpc.res" and msg.get("id") == "g1":
+                        calls_before_explicit_translate.append(len(translate_calls))
                         got_get_res.set()
+                        # 2. Lazy thoughts.translate triggered on-demand for step 3
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "rpc.req",
+                                    "id": "t3",
+                                    "method": "thoughts.translate",
+                                    "params": {"conversationId": "c-1", "stepIndexes": [3]},
+                                }
+                            )
+                        )
                     elif msg.get("type") == "event" and msg.get("event") == "transcript.delta":
                         steps = msg.get("data", {}).get("steps", [])
                         if any(s.get("stepIndex") == 3 and s.get("thinkingZh") for s in steps):
                             got_zh_delta.set()
-                            # 2. thoughts.translate force=True on step 1
+                            # 3. thoughts.translate force=True on step 1
                             await ws.send(
                                 json.dumps(
                                     {
@@ -798,9 +830,14 @@ class RunnerAndConfigTests(unittest.IsolatedAsyncioTestCase):
             # Step 2 is already Chinese -> thinkingZh == thinking, thinkingTranslating == False
             self.assertEqual(get_res["steps"][0]["thinkingZh"], "让我直接用中文思考下一步。")
             self.assertFalse(get_res["steps"][0]["thinkingTranslating"])
-            # Step 3 is English -> non-blocking return with thinkingTranslating == True
+            # Step 3 is English -> lazy mode does NOT eagerly translate on conversations.get
+            self.assertEqual(calls_before_explicit_translate, [0])
             self.assertIsNone(get_res["steps"][1]["thinkingZh"])
-            self.assertTrue(get_res["steps"][1]["thinkingTranslating"])
+            self.assertFalse(get_res["steps"][1]["thinkingTranslating"])
+
+            t3_res = next(m for m in received if m.get("type") == "rpc.res" and m.get("id") == "t3")["result"]
+            self.assertEqual(t3_res["ok"], True)
+            self.assertEqual(t3_res["queued"], 1)
 
             # Async push delta arrived
             zh_delta = next(
@@ -815,11 +852,83 @@ class RunnerAndConfigTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(zh_delta["data"]["steps"][0]["thinkingTranslateError"])
 
             tr_res = next(m for m in received if m.get("type") == "rpc.res" and m.get("id") == "t1")["result"]
-            self.assertEqual(tr_res, {"ok": True, "queued": 1})
+            self.assertEqual(tr_res["ok"], True)
+            self.assertEqual(tr_res["queued"], 1)
 
             stop_res = next(m for m in received if m.get("type") == "rpc.res" and m.get("id") == "s1")["result"]
             self.assertEqual(stop_res["method"], "interrupt_message")
             self.assertTrue(stop_res["interruptQueued"])
+
+    async def test_desktop_control_fast_path_burst_and_translate_cache_direct(self) -> None:
+        from unittest.mock import MagicMock
+        from agy_bridge.thought_translator import AsyncThoughtTranslator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj_dir = root / "projects"
+            proj_dir.mkdir()
+            brain_dir = root / "brain"
+            log_dir = brain_dir / "c-lazy" / ".system_generated" / "logs"
+            log_dir.mkdir(parents=True)
+            (log_dir / "transcript_full.jsonl").write_text(
+                json.dumps(
+                    {
+                        "step_index": 0,
+                        "type": "PLANNER_RESPONSE",
+                        "content": "Done",
+                        "thinking": "Verify cached lookup returns directly on explicit expand.",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            desktop = MagicMock()
+            desktop.control.return_value = {"ok": True}
+            translator = AsyncThoughtTranslator(
+                cache_db_path=root / "thought-zh.db",
+                http_fn=lambda *a: (200, json.dumps([["已命中缓存译文。"]])),
+                env={},
+            )
+            src_hash = translator._hash_text("Verify cached lookup returns directly on explicit expand.")
+            translator._persist_translation(src_hash, "已命中缓存译文。", "cache")
+
+            dispatcher = BridgeDispatcher(
+                conv_client=MagicMock(),
+                agent_api=MagicMock(),
+                project_registry=ProjectRegistry(proj_dir),
+                transcript_reader=TranscriptReader(brain_dir=brain_dir),
+                fleet_orchestrator=MagicMock(),
+                files_service=MagicMock(),
+                desktop_controller=desktop,
+                quota_service=MagicMock(),
+                hostname="TEST-HOST",
+                thought_translator=translator,
+            )
+            try:
+                # 1. Explicit thoughts.translate returns cached translations directly
+                tr_res = await dispatcher._rpc_thoughts_translate({"conversationId": "c-lazy", "stepIndexes": [0]})
+                self.assertEqual(tr_res.get("translations"), [{"stepIndex": 0, "thinkingZh": "已命中缓存译文。"}])
+
+                # 2. Dispatcher exposes desktop burst trigger for instant post-click frame wakeup
+                self.assertTrue(hasattr(dispatcher, "trigger_desktop_burst"), "BridgeDispatcher must expose trigger_desktop_burst()")
+                dispatcher.desktop_wake_event.clear()
+                dispatcher.trigger_desktop_burst(0.5)
+                self.assertTrue(dispatcher.desktop_wake_event.is_set())
+
+                # 3. End-to-end desktop.ack updates acked seq and forceKeyframe requests fresh keyframe
+                self.assertTrue(hasattr(dispatcher, "on_desktop_ack"), "BridgeDispatcher must implement on_desktop_ack()")
+                dispatcher.desktop_last_sent_seq = 5
+                dispatcher.desktop_last_acked_seq = 3
+                dispatcher.on_desktop_ack(5)
+                self.assertEqual(dispatcher.desktop_last_acked_seq, 5)
+                self.assertTrue(dispatcher.desktop_ack_event.is_set())
+
+                dispatcher.desktop_force_keyframe = False
+                await dispatcher._rpc_desktop_stream({"enabled": True, "fps": 30, "forceKeyframe": True})
+                self.assertTrue(dispatcher.desktop_force_keyframe)
+            finally:
+                translator.close()
 
 
 if __name__ == "__main__":

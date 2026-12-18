@@ -132,7 +132,7 @@ export function createStaticHandler(publicDir, { secureCookie = true } = {}) {
     const cacheControl =
       ext === '.html' || normalized === 'sw.js' || normalized === 'manifest.webmanifest'
         ? 'no-cache, no-store, must-revalidate'
-        : 'public, max-age=300';
+        : 'no-cache, must-revalidate';
 
     let data;
     try {
@@ -170,7 +170,7 @@ export function createStaticHandler(publicDir, { secureCookie = true } = {}) {
     if (ext === '.html') {
       const connectSrc = secureCookie ? "'self' wss:" : "'self' wss: ws:";
       headers['Content-Security-Policy'] =
-        `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src ${connectSrc}; font-src 'self' data:; object-src 'none'; worker-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`;
+        `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src ${connectSrc}; font-src 'self' data:; object-src 'none'; worker-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`;
     } else if (ext === '.svg') {
       headers['Content-Security-Policy'] = "default-src 'none'; sandbox";
     }

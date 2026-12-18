@@ -10,6 +10,9 @@ const MAX_CLIENT_MISSED_PINGS = 3;
 const MAX_RECENT_NOTIFICATIONS = 30;
 const REMOTE_TASK_ZOMBIE_TTL_MS = 2 * 60 * 60 * 1000;
 const FAST_COMPLETE_MIN_AGE_MS = 1500;
+const MAX_DESKTOP_FRAME_BUFFERED_BYTES = 768 * 1024;
+const CODEC_RANK = { '': 0, vp8: 1, vp9: 2, vp9_444: 3 };
+const RANK_TO_CODEC = ['', 'vp8', 'vp9', 'vp9_444'];
 
 function safeSend(ws, obj) {
   if (!ws || ws.readyState !== WS_OPEN) return false;
@@ -58,7 +61,16 @@ export class RelayHub {
     this.pendingRpc = new Map();
     this.clients = new Map();
     this.lastWatchKey = '';
-    this.lastDesktopConfig = { enabled: false, fps: 1.5, quality: 84, maxWidth: 1600, screenId: '0' };
+    this.lastDesktopConfig = {
+      enabled: false,
+      fps: 1.5,
+      quality: 84,
+      maxWidth: 1600,
+      screenId: '0',
+      preferVp8: false,
+      videoCodec: '',
+    };
+    this._droppedDesktopFrame = false;
 
     this.desktopLease = null; // { jti, expiresAtMs }
     this.desktopLeaseTimer = null;
@@ -283,6 +295,17 @@ export class RelayHub {
     this.bridgeInfo.lsConnected = false;
     this.bridgeInfo.desktopArmed = false;
     this.bridgeInfo.desktopArmedUntil = null;
+    this.lastWatchKey = '';
+    this.lastDesktopConfig = {
+      enabled: false,
+      fps: 1.5,
+      quality: 84,
+      maxWidth: 1600,
+      screenId: '0',
+      preferVp8: false,
+      videoCodec: '',
+    };
+    this._droppedDesktopFrame = false;
     this._rejectAllPending(rpcErrorMsg);
     this.lockDesktop(lockReason);
     this.broadcastEvent('bridge.status', this.getBridgeInfo());
@@ -320,9 +343,19 @@ export class RelayHub {
         desktopArmed: false,
         desktopArmedUntil: null,
       };
+      this.lastWatchKey = '';
+      this.lastDesktopConfig = {
+        enabled: false,
+        fps: 1.5,
+        quality: 84,
+        maxWidth: 1600,
+        screenId: '0',
+        preferVp8: false,
+      };
+      this._droppedDesktopFrame = false;
       this.broadcastEvent('bridge.status', this.getBridgeInfo());
       this._syncWatchState();
-      this._syncDesktopStreamState();
+      this._syncDesktopStreamState({ forceKeyframe: true });
       return;
     }
 
@@ -357,10 +390,24 @@ export class RelayHub {
         return;
       }
       if (msg.event === 'desktop.frame') {
+        let droppedAny = false;
+        let sentAny = false;
         for (const [clientWs, meta] of this.clients.entries()) {
           if (meta.desktop.enabled) {
-            safeSend(clientWs, { type: 'event', event: 'desktop.frame', data: msg.data });
+            if (Number(clientWs.bufferedAmount || 0) > MAX_DESKTOP_FRAME_BUFFERED_BYTES) {
+              droppedAny = true;
+              continue;
+            }
+            if (safeSend(clientWs, { type: 'event', event: 'desktop.frame', data: msg.data })) {
+              sentAny = true;
+            }
           }
+        }
+        if (droppedAny) {
+          this._droppedDesktopFrame = true;
+        } else if (sentAny && this._droppedDesktopFrame) {
+          this._droppedDesktopFrame = false;
+          this._syncDesktopStreamState({ forceKeyframe: true });
         }
         return;
       }
@@ -454,7 +501,16 @@ export class RelayHub {
 
     const meta = {
       watchedConversationId: null,
-      desktop: { enabled: false, fps: 1.5, quality: 84, maxWidth: 1600, screenId: '0', updatedAt: 0 },
+      desktop: {
+        enabled: false,
+        fps: 1.5,
+        quality: 84,
+        maxWidth: 1600,
+        screenId: '0',
+        preferVp8: false,
+        videoCodec: '',
+        updatedAt: 0,
+      },
       jti: typeof session?.jti === 'string' && session.jti ? session.jti : null,
       exp: typeof session?.exp === 'number' && Number.isFinite(session.exp) ? session.exp : null,
       epoch: typeof session?.epoch === 'number' && Number.isFinite(session.epoch) ? session.epoch : null,
@@ -529,19 +585,45 @@ export class RelayHub {
     }
 
     if (msg.type === 'desktop.subscribe') {
+      const wasEnabled = Boolean(meta.desktop?.enabled);
       const cleanScreenId =
         typeof msg.screenId === 'string' && /^[a-zA-Z0-9_-]{1,16}$/.test(msg.screenId)
           ? msg.screenId
           : '0';
+      const nextEnabled = Boolean(msg.enabled);
+      const rawCodec = typeof msg.videoCodec === 'string' ? msg.videoCodec.trim().toLowerCase() : '';
+      const cleanCodec =
+        rawCodec === 'vp9_444' || rawCodec === 'vp9' || rawCodec === 'vp8'
+          ? rawCodec
+          : msg.preferVp8
+          ? 'vp8'
+          : '';
       meta.desktop = {
-        enabled: Boolean(msg.enabled),
-        fps: Math.max(0.5, Math.min(5, Number(msg.fps) || 1.5)),
+        enabled: nextEnabled,
+        fps: Math.max(0.5, Math.min(60, Number(msg.fps) || 1.5)),
         quality: Math.max(20, Math.min(95, Number(msg.quality) || 84)),
         maxWidth: Math.max(480, Math.min(2560, Number(msg.maxWidth) || 1600)),
         screenId: cleanScreenId,
+        preferVp8: Boolean(cleanCodec),
+        videoCodec: cleanCodec,
         updatedAt: this.nowFn(),
       };
-      this._syncDesktopStreamState();
+      this._syncDesktopStreamState({ forceKeyframe: !wasEnabled && nextEnabled });
+      return;
+    }
+
+    if (msg.type === 'desktop.ack') {
+      const seq = Number(msg.seq);
+      if (Number.isFinite(seq) && seq > 0 && this.isBridgeOnline()) {
+        safeSend(this.bridgeWs, { type: 'desktop.ack', seq: Math.floor(seq) });
+      }
+      return;
+    }
+
+    if (msg.type === 'desktop.keyframe') {
+      if (meta.desktop?.enabled) {
+        this._syncDesktopStreamState({ forceKeyframe: true });
+      }
       return;
     }
 
@@ -714,6 +796,7 @@ export class RelayHub {
   }
 
   _syncWatchState() {
+    if (!this.isBridgeOnline()) return;
     const watched = [];
     for (const meta of this.clients.values()) {
       if (meta.watchedConversationId && !watched.includes(meta.watchedConversationId)) {
@@ -743,8 +826,10 @@ export class RelayHub {
     this._syncDesktopStreamState();
   }
 
-  _syncDesktopStreamState() {
+  _syncDesktopStreamState({ forceKeyframe = false } = {}) {
+    if (!this.isBridgeOnline()) return;
     let anyEnabled = false;
+    let minCodecRank = 3;
     let maxFps = 1.0;
     let maxQuality = 50;
     let maxWidth = 800;
@@ -754,6 +839,8 @@ export class RelayHub {
     for (const meta of this.clients.values()) {
       if (meta.desktop.enabled) {
         anyEnabled = true;
+        const cRank = CODEC_RANK[meta.desktop.videoCodec || (meta.desktop.preferVp8 ? 'vp8' : '')] ?? 0;
+        minCodecRank = Math.min(minCodecRank, cRank);
         maxFps = Math.max(maxFps, meta.desktop.fps);
         maxQuality = Math.max(maxQuality, meta.desktop.quality);
         maxWidth = Math.max(maxWidth, meta.desktop.maxWidth);
@@ -765,18 +852,36 @@ export class RelayHub {
       }
     }
 
-    const next = { enabled: anyEnabled, fps: maxFps, quality: maxQuality, maxWidth, screenId: activeScreenId };
+    const videoCodec = anyEnabled ? RANK_TO_CODEC[minCodecRank] || '' : '';
+    const preferVp8 = Boolean(videoCodec);
+    const codecChanged =
+      anyEnabled &&
+      (videoCodec !== (this.lastDesktopConfig.videoCodec || '') ||
+        preferVp8 !== Boolean(this.lastDesktopConfig.preferVp8));
+    const shouldForceKf = Boolean((forceKeyframe || codecChanged) && anyEnabled);
+    const next = {
+      enabled: anyEnabled,
+      fps: maxFps,
+      quality: maxQuality,
+      maxWidth,
+      screenId: activeScreenId,
+      preferVp8,
+      videoCodec,
+    };
     const changed =
+      shouldForceKf ||
       next.enabled !== this.lastDesktopConfig.enabled ||
       (anyEnabled &&
         (next.fps !== this.lastDesktopConfig.fps ||
           next.quality !== this.lastDesktopConfig.quality ||
           next.maxWidth !== this.lastDesktopConfig.maxWidth ||
-          next.screenId !== this.lastDesktopConfig.screenId));
+          next.screenId !== this.lastDesktopConfig.screenId ||
+          next.preferVp8 !== this.lastDesktopConfig.preferVp8 ||
+          next.videoCodec !== this.lastDesktopConfig.videoCodec));
 
     if (changed) {
       this.lastDesktopConfig = next;
-      this._fireBridgeCommand('desktop.stream', next);
+      this._fireBridgeCommand('desktop.stream', shouldForceKf ? { ...next, forceKeyframe: true } : next);
     }
   }
 

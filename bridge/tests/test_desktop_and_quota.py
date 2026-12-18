@@ -116,6 +116,11 @@ class DesktopAndQuotaTests(unittest.IsolatedAsyncioTestCase):
         hi_factors = _sof0_sampling_factors(base64.b64decode(hi["jpegBase64"]))
         self.assertEqual(hi_factors, [0x11, 0x11, 0x11], f"Expected 4:4:4 sampling for HD quality, got {hi_factors}")
 
+        fast = ctrl.snapshot(max_width=1600, quality=84, fast_encode=True)
+        self.assertEqual(fast["width"], 1600)
+        fast_factors = _sof0_sampling_factors(base64.b64decode(fast["jpegBase64"]))
+        self.assertEqual(fast_factors, [0x11, 0x11, 0x11])
+
         lo = ctrl.snapshot(max_width=960, quality=60)
         lo_factors = _sof0_sampling_factors(base64.b64decode(lo["jpegBase64"]))
         self.assertNotEqual(lo_factors, [0x11, 0x11, 0x11])
@@ -406,6 +411,185 @@ class DesktopAndQuotaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(spy.events[0][0], "move_abs")
         self.assertLess(spy.events[0][1], 0)
         self.assertEqual(spy.events[1], ("scroll", 0, -3))
+
+    def test_monitor_cache_and_zero_bloat_click_latency(self) -> None:
+        from unittest.mock import patch
+        from agy_bridge.desktop_control import PilScreenBackend, Win32InputBackend
+
+        calls = 0
+
+        def fake_enum():
+            nonlocal calls
+            calls += 1
+            return [{"id": "0", "label": "主屏 1", "left": 0, "top": 0, "right": 1920, "bottom": 1080, "width": 1920, "height": 1080, "primary": True}]
+
+        with patch("agy_bridge.desktop_control.enumerate_windows_monitors", side_effect=fake_enum):
+            backend = PilScreenBackend()
+            first = backend.list_monitors()
+            second = backend.list_monitors()
+            third = backend.list_monitors()
+        self.assertEqual(calls, 1, "Repeated list_monitors calls should hit short TTL cache without re-enumerating displays")
+        self.assertEqual(len(first), 1)
+        self.assertEqual(first, second)
+        self.assertEqual(second, third)
+
+        if hasattr(Win32InputBackend, "CLICK_HOLD_SEC"):
+            self.assertLessEqual(Win32InputBackend.CLICK_HOLD_SEC, 0.005)
+        else:
+            self.fail("Win32InputBackend must expose fast CLICK_HOLD_SEC <= 0.005s instead of 45ms sleep bloat")
+
+    def test_stream_frame_skips_unchanged_and_emits_dirty_rect_patch(self) -> None:
+        from PIL import Image, ImageDraw
+
+        class MutableScreen:
+            supports_bbox = True
+
+            def __init__(self) -> None:
+                self.img = Image.new("RGB", (1600, 900), (24, 26, 32))
+
+            def list_monitors(self):
+                return [{"id": "0", "label": "主屏 1", "left": 0, "top": 0, "right": 1600, "bottom": 900, "width": 1600, "height": 900, "primary": True}]
+
+            def capture(self, *, bbox=None, all_screens=False):
+                return self.img.copy()
+
+        ms = MutableScreen()
+        ctrl = DesktopController(screen_backend=ms, input_backend=SpyInputBackend(1600, 900))
+        self.assertTrue(hasattr(ctrl, "stream_frame"), "DesktopController must implement stream_frame()")
+
+        # 1. First frame is a full keyframe
+        f1 = ctrl.stream_frame(max_width=1600, quality=84)
+        self.assertIsNotNone(f1)
+        self.assertTrue(f1["keyframe"])
+        self.assertNotIn("patch", f1)
+        self.assertEqual(f1["seq"], 1)
+
+        # 2. Unchanged screen returns None (0 bytes transmitted)
+        f2 = ctrl.stream_frame(max_width=1600, quality=84)
+        self.assertIsNone(f2)
+
+        # 3. Small UI region update emits compact dirty-rect patch
+        draw = ImageDraw.Draw(ms.img)
+        draw.rectangle([400, 250, 580, 360], fill=(210, 95, 60))
+        f3 = ctrl.stream_frame(max_width=1600, quality=84)
+        self.assertIsNotNone(f3)
+        self.assertFalse(f3["keyframe"])
+        self.assertIn("patch", f3)
+        self.assertEqual(f3["seq"], 2)
+        self.assertLess(f3["patch"]["w"], 250)
+        self.assertLess(f3["patch"]["h"], 160)
+        self.assertLess(len(f3["jpegBase64"]), len(f1["jpegBase64"]) // 2)
+
+        # 4. Explicit force_keyframe emits full keyframe even if unchanged
+        f4 = ctrl.stream_frame(max_width=1600, quality=84, force_keyframe=True)
+        self.assertIsNotNone(f4)
+        self.assertTrue(f4["keyframe"])
+        self.assertEqual(f4["seq"], 3)
+
+    def test_default_desktop_controller_has_live_screen_backend_on_windows(self) -> None:
+        import sys
+        from agy_bridge import desktop_control
+
+        if sys.platform == "win32":
+            self.assertIsNotNone(desktop_control.ImageGrab, "PIL.ImageGrab must import cleanly on Windows")
+            default_ctrl = desktop_control.DesktopController()
+            self.assertIsNotNone(default_ctrl._screen, "Default DesktopController() must attach PilScreenBackend on Windows")
+            self.assertTrue(default_ctrl.supported)
+
+    def test_stream_frame_vp8_encodes_keyframe_skips_unchanged_and_emits_tiny_pframe(self) -> None:
+        from PIL import Image, ImageDraw
+
+        class MutableScreen:
+            supports_bbox = True
+
+            def __init__(self) -> None:
+                self.img = Image.new("RGB", (1281, 721), (26, 28, 34))
+
+            def list_monitors(self):
+                return [{"id": "0", "label": "主屏 1", "left": 0, "top": 0, "right": 1281, "bottom": 721, "width": 1281, "height": 721, "primary": True}]
+
+            def capture(self, *, bbox=None, all_screens=False):
+                return self.img.copy()
+
+        ms = MutableScreen()
+        ctrl = DesktopController(screen_backend=ms, input_backend=SpyInputBackend(1281, 721))
+
+        # 1. Initial VP8 keyframe with even-aligned dimensions
+        f1 = ctrl.stream_frame(max_width=1280, quality=84, prefer_vp8=True)
+        self.assertIsNotNone(f1)
+        self.assertEqual(f1["codec"], "vp8")
+        self.assertTrue(f1["keyframe"])
+        self.assertIn("vp8Base64", f1)
+        self.assertEqual(f1["width"] % 2, 0)
+        self.assertEqual(f1["height"] % 2, 0)
+
+        # 2. Unchanged screen still returns None (0 bytes)
+        f2 = ctrl.stream_frame(max_width=1280, quality=84, prefer_vp8=True)
+        self.assertIsNone(f2)
+
+        # 3. Large moving window (>55% screen!) emits compact VP8 P-frame instead of 200KB JPEG keyframe
+        draw = ImageDraw.Draw(ms.img)
+        draw.rectangle([40, 40, 1180, 660], fill=(40, 45, 55), outline=(220, 100, 60), width=3)
+        f3 = ctrl.stream_frame(max_width=1280, quality=84, prefer_vp8=True)
+        self.assertIsNotNone(f3)
+        self.assertEqual(f3["codec"], "vp8")
+        self.assertFalse(f3["keyframe"])
+        self.assertLess(len(f3["vp8Base64"]), 32 * 1024)
+
+    def test_stream_frame_vp9_444_preserves_high_psnr_text_clarity_and_tiny_pframe(self) -> None:
+        import av
+        import base64
+        import math
+        from PIL import Image, ImageDraw
+
+        class CrispTextScreen:
+            supports_bbox = True
+
+            def __init__(self) -> None:
+                self.img = Image.new("RGB", (1280, 720), (248, 247, 244))
+                draw = ImageDraw.Draw(self.img)
+                for row in range(40, 660, 28):
+                    draw.text((48, row), f"清晰度验收 ClearType Subpixel Text {row} 0.04833 p=0.0001", fill=(28, 30, 36))
+                    draw.text((620, row), f"彩色高亮 Highlight {row} χ²(2)=18.88", fill=(210, 58, 42))
+
+            def list_monitors(self):
+                return [{"id": "0", "label": "主屏 1", "left": 0, "top": 0, "right": 1280, "bottom": 720, "width": 1280, "height": 720, "primary": True}]
+
+            def capture(self, *, bbox=None, all_screens=False):
+                return self.img.copy()
+
+        cs = CrispTextScreen()
+        ctrl = DesktopController(screen_backend=cs, input_backend=SpyInputBackend(1280, 720))
+
+        f1 = ctrl.stream_frame(max_width=2560, quality=93, prefer_vp8=True, video_codec="vp9_444")
+        self.assertIsNotNone(f1)
+        self.assertEqual(f1["codec"], "vp9_444")
+        self.assertTrue(f1["keyframe"])
+        self.assertEqual((f1["width"], f1["height"]), (1280, 720))
+
+        dec = av.CodecContext.create("libvpx-vp9", "r")
+        dec.open()
+        pkt = av.Packet(base64.b64decode(f1["vp8Base64"]))
+        decoded_frames = dec.decode(pkt)
+        self.assertEqual(len(decoded_frames), 1)
+        self.assertEqual(decoded_frames[0].format.name, "yuv444p")
+        rec_rgb = decoded_frames[0].to_image().convert("RGB")
+        orig_bytes = cs.img.tobytes()
+        rec_bytes = rec_rgb.tobytes()
+        mse = sum((a - b) ** 2 for a, b in zip(orig_bytes, rec_bytes)) / float(len(orig_bytes))
+        psnr = 10.0 * math.log10((255.0 ** 2) / max(mse, 1e-6))
+        self.assertGreater(psnr, 42.0, f"Expected >42dB crisp text PSNR with VP9 YUV444, got {psnr:.2f}dB")
+
+        # Unchanged screen returns None
+        self.assertIsNone(ctrl.stream_frame(max_width=2560, quality=93, prefer_vp8=True, video_codec="vp9_444"))
+
+        # Small cursor/typing update produces tiny delta P-frame
+        ImageDraw.Draw(cs.img).rectangle([100, 680, 220, 704], fill=(45, 138, 94))
+        f3 = ctrl.stream_frame(max_width=2560, quality=93, prefer_vp8=True, video_codec="vp9_444")
+        self.assertIsNotNone(f3)
+        self.assertEqual(f3["codec"], "vp9_444")
+        self.assertFalse(f3["keyframe"])
+        self.assertLess(len(f3["vp8Base64"]), 12 * 1024)
 
 
 if __name__ == "__main__":

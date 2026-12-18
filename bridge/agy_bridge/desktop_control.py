@@ -5,13 +5,15 @@ from __future__ import annotations
 import base64
 import ctypes
 from ctypes import wintypes
+import fractions
 import io
 import math
 import sys
+import threading
 import time
 from typing import Any, Callable
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 from agy_bridge.antigravity_api import AntigravityError
 
@@ -19,6 +21,14 @@ try:
     from PIL import ImageGrab
 except ImportError:  # pragma: no cover - non-desktop platforms
     ImageGrab = None  # type: ignore[assignment]
+
+try:
+    import av
+
+    AV_AVAILABLE = True
+except ImportError:  # pragma: no cover - optional VP8 runtime
+    av = None  # type: ignore[assignment]
+    AV_AVAILABLE = False
 
 
 # Win32 constants
@@ -312,18 +322,126 @@ def enumerate_windows_monitors() -> list[dict[str, Any]]:
     return monitors
 
 
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", ctypes.c_long),
+        ("biHeight", ctypes.c_long),
+        ("biPlanes", ctypes.c_ushort),
+        ("biBitCount", ctypes.c_ushort),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", ctypes.c_long),
+        ("biYPelsPerMeter", ctypes.c_long),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+class _Win32GdiGrabber:
+    """Thread-local reusable Win32 GDI BitBlt screen grabber for high-FPS capture."""
+
+    def __init__(self) -> None:
+        self._tls = threading.local()
+
+    def grab_bbox(self, left: int, top: int, right: int, bottom: int) -> Image.Image | None:
+        if sys.platform != "win32":
+            return None
+        width = int(right) - int(left)
+        height = int(bottom) - int(top)
+        if width <= 0 or height <= 0:
+            return None
+
+        user32 = ctypes.windll.user32
+        gdi32 = ctypes.windll.gdi32
+        state = getattr(self._tls, "state", None)
+        hdc_screen = user32.GetDC(0)
+        if not hdc_screen:
+            return None
+
+        try:
+            if state is None or state["w"] != width or state["h"] != height:
+                if state is not None:
+                    try:
+                        gdi32.DeleteObject(state["hbmp"])
+                        gdi32.DeleteDC(state["hdc_mem"])
+                    except Exception:
+                        pass
+                hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
+                hbmp = gdi32.CreateCompatibleBitmap(hdc_screen, width, height)
+                if not hdc_mem or not hbmp:
+                    if hbmp:
+                        gdi32.DeleteObject(hbmp)
+                    if hdc_mem:
+                        gdi32.DeleteDC(hdc_mem)
+                    self._tls.state = None
+                    return None
+                gdi32.SelectObject(hdc_mem, hbmp)
+                bmi = _BITMAPINFOHEADER()
+                bmi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+                bmi.biWidth = width
+                bmi.biHeight = -height  # top-down DIB
+                bmi.biPlanes = 1
+                bmi.biBitCount = 32
+                bmi.biCompression = 0  # BI_RGB
+                buf = (ctypes.c_ubyte * (width * height * 4))()
+                state = {"w": width, "h": height, "hdc_mem": hdc_mem, "hbmp": hbmp, "bmi": bmi, "buf": buf}
+                self._tls.state = state
+
+            if not gdi32.BitBlt(state["hdc_mem"], 0, 0, width, height, hdc_screen, int(left), int(top), 0x00CC0020):
+                return None
+            scanlines = gdi32.GetDIBits(
+                state["hdc_mem"], state["hbmp"], 0, height, state["buf"], ctypes.byref(state["bmi"]), 0
+            )
+            if not scanlines:
+                return None
+            return Image.frombuffer("RGB", (width, height), state["buf"], "raw", "BGRX", 0, 1).copy()
+        finally:
+            user32.ReleaseDC(0, hdc_screen)
+
+
 class PilScreenBackend:
-    """Monitor-aware screen capture using Pillow ImageGrab (no cv2/pyautogui)."""
+    """Monitor-aware screen capture using cached Win32 BitBlt with Pillow ImageGrab fallback."""
 
     supports_bbox = True
+    MONITOR_CACHE_TTL_SEC = 5.0
+
+    def __init__(self) -> None:
+        self._gdi = _Win32GdiGrabber() if sys.platform == "win32" else None
+        self._mon_cache: list[dict[str, Any]] | None = None
+        self._mon_cache_sig: tuple[int, ...] | None = None
+        self._mon_cache_at: float = 0.0
+
+    @staticmethod
+    def _virtual_screen_sig() -> tuple[int, ...]:
+        if sys.platform != "win32":
+            return ()
+        u32 = ctypes.windll.user32
+        return (int(u32.GetSystemMetrics(76)), int(u32.GetSystemMetrics(77)), int(u32.GetSystemMetrics(78)), int(u32.GetSystemMetrics(79)))
 
     def list_monitors(self) -> list[dict[str, Any]]:
-        return enumerate_windows_monitors()
+        now = time.monotonic()
+        sig = self._virtual_screen_sig()
+        if (
+            self._mon_cache is not None
+            and self._mon_cache_sig == sig
+            and (now - self._mon_cache_at) < self.MONITOR_CACHE_TTL_SEC
+        ):
+            return self._mon_cache
+        mons = enumerate_windows_monitors()
+        self._mon_cache = mons
+        self._mon_cache_sig = sig
+        self._mon_cache_at = now
+        return mons
 
     def capture(self, *, bbox: tuple[int, int, int, int] | None = None, all_screens: bool = False) -> Image.Image:
+        _enable_dpi_awareness()
+        if self._gdi is not None and bbox is not None:
+            img_fast = self._gdi.grab_bbox(bbox[0], bbox[1], bbox[2], bbox[3])
+            if img_fast is not None:
+                return img_fast
         if ImageGrab is None:
             raise AntigravityError("DESKTOP_UNSUPPORTED", "PIL.ImageGrab is unavailable on this host", status=501)
-        _enable_dpi_awareness()
         if bbox is not None:
             img = ImageGrab.grab(bbox=bbox, all_screens=True)
         else:
@@ -335,6 +453,8 @@ class PilScreenBackend:
 
 class Win32InputBackend:
     """Pure ctypes user32.dll mouse and Unicode keyboard control backend."""
+
+    CLICK_HOLD_SEC = 0.002
 
     def __init__(self) -> None:
         if sys.platform != "win32":
@@ -371,13 +491,13 @@ class Win32InputBackend:
             down, up = _MOUSEEVENTF_RIGHTDOWN, _MOUSEEVENTF_RIGHTUP
         else:
             down, up = _MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP
-        time.sleep(0.02)
         for i in range(max(1, int(count))):
             self._send_mouse_flag(down)
-            time.sleep(0.025)
+            if self.CLICK_HOLD_SEC > 0:
+                time.sleep(self.CLICK_HOLD_SEC)
             self._send_mouse_flag(up)
             if i + 1 < count:
-                time.sleep(0.06)
+                time.sleep(0.03)
 
     def scroll(self, dx: int, dy: int) -> None:
         if dy:
@@ -459,8 +579,16 @@ class DesktopController:
         self._now_monotonic = now_monotonic or time.monotonic
         self._armed_until: float = 0.0
         self._active_screen_id: str = "0"
+        self._stream_lock = threading.Lock()
+        self._stream_ref_raw: Image.Image | None = None
+        self._stream_ref_meta: tuple[Any, ...] | None = None
+        self._stream_seq: int = 0
+        self._stream_patches_since_kf: int = 0
+        self._vp8_ctx: Any | None = None
+        self._vp8_meta: tuple[Any, ...] | None = None
+        self._vp8_pts: int = 0
 
-        if self._screen is None and ImageGrab is not None:
+        if self._screen is None and (sys.platform == "win32" or ImageGrab is not None):
             self._screen = PilScreenBackend()
         if self._input is None and sys.platform == "win32":
             try:
@@ -529,6 +657,7 @@ class DesktopController:
         max_width: int = 1280,
         quality: int = 65,
         screen_id: str | None = None,
+        fast_encode: bool = False,
     ) -> dict[str, Any]:
         if self._screen is None:
             raise AntigravityError("DESKTOP_UNSUPPORTED", "Desktop capture backend unavailable", status=501)
@@ -556,7 +685,8 @@ class DesktopController:
             ratio = target_max_w / float(screen_w)
             out_w = target_max_w
             out_h = max(1, int(round(screen_h * ratio)))
-            img = img.resize((out_w, out_h), Image.Resampling.LANCZOS)
+            resampler = Image.Resampling.BILINEAR if fast_encode else Image.Resampling.LANCZOS
+            img = img.resize((out_w, out_h), resampler)
         else:
             out_w, out_h = screen_w, screen_h
 
@@ -567,7 +697,7 @@ class DesktopController:
         save_kwargs: dict[str, Any] = {
             "format": "JPEG",
             "quality": jpeg_quality,
-            "optimize": True,
+            "optimize": not bool(fast_encode),
         }
         if jpeg_quality >= 75:
             save_kwargs["subsampling"] = 0
@@ -593,6 +723,284 @@ class DesktopController:
             ],
             "ts": int(self._now_ms()),
         }
+
+    def reset_stream_reference(self) -> None:
+        with self._stream_lock:
+            self._stream_ref_raw = None
+            self._stream_ref_meta = None
+            self._stream_patches_since_kf = 0
+            self._vp8_ctx = None
+            self._vp8_meta = None
+            self._vp8_pts = 0
+
+    def stream_frame(
+        self,
+        *,
+        max_width: int = 1600,
+        quality: int = 84,
+        screen_id: str | None = None,
+        force_keyframe: bool = False,
+        prefer_vp8: bool = False,
+        video_codec: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Capture and delta-encode live stream frame: VP9-YUV444/VP9/VP8 video packet when requested, or JPEG fallback."""
+        if self._screen is None:
+            raise AntigravityError("DESKTOP_UNSUPPORTED", "Desktop capture backend unavailable", status=501)
+
+        monitors = self.get_monitors()
+        target = str(screen_id or self._active_screen_id or "0").strip()
+        mon = next((m for m in monitors if m["id"] == target), monitors[0])
+        if screen_id:
+            self._active_screen_id = mon["id"]
+
+        if getattr(self._screen, "supports_bbox", False):
+            bbox_mon = (mon["left"], mon["top"], mon["right"], mon["bottom"])
+            raw_img: Image.Image = self._screen.capture(
+                bbox=bbox_mon,
+                all_screens=(len(monitors) > 1 or mon["id"] == "all"),
+            )
+        else:
+            raw_img = self._screen.capture()
+
+        if raw_img.mode != "RGB":
+            raw_img = raw_img.convert("RGB")
+
+        screen_w, screen_h = raw_img.size
+        target_max_w = max(320, min(2560, int(max_width or 1600)))
+        jpeg_quality = max(20, min(95, int(quality or 84)))
+        if screen_w > target_max_w:
+            out_w = target_max_w
+            out_h = max(1, int(round(screen_h * (target_max_w / float(screen_w)))))
+        else:
+            out_w, out_h = screen_w, screen_h
+
+        monitors_meta = [
+            {
+                "id": m["id"],
+                "label": m["label"],
+                "width": m["width"],
+                "height": m["height"],
+                "primary": bool(m.get("primary")),
+            }
+            for m in monitors
+        ]
+
+        req_codec = str(video_codec or "").strip().lower()
+        if req_codec not in {"vp9_444", "vp9", "vp8"}:
+            req_codec = "vp8" if prefer_vp8 else ""
+
+        use_video = bool(req_codec and AV_AVAILABLE and av is not None)
+        if use_video:
+            vp_w = max(2, out_w & ~1)
+            vp_h = max(2, out_h & ~1)
+            if req_codec == "vp9_444":
+                av_codec_name = "libvpx-vp9"
+                pix_fmt = "yuv444p"
+                if jpeg_quality >= 91:
+                    qmin, qmax, crf, bit_rate = 1, 12, "8", 5_200_000
+                elif jpeg_quality >= 86:
+                    qmin, qmax, crf, bit_rate = 2, 18, "12", 4_200_000
+                elif jpeg_quality >= 80:
+                    qmin, qmax, crf, bit_rate = 3, 22, "15", 3_600_000
+                else:
+                    qmin, qmax, crf, bit_rate = 4, 26, "18", 3_000_000
+                enc_opts = {
+                    "deadline": "realtime",
+                    "cpu-used": "8",
+                    "lag-in-frames": "0",
+                    "error-resilient": "1",
+                    "threads": "4",
+                    "tune-content": "screen",
+                    "row-mt": "1",
+                    "crf": crf,
+                }
+            elif req_codec == "vp9":
+                av_codec_name = "libvpx-vp9"
+                pix_fmt = "yuv420p"
+                qmin, qmax, crf, bit_rate = (2, 16, "10", 4_000_000) if jpeg_quality >= 86 else (4, 22, "15", 3_200_000)
+                enc_opts = {
+                    "deadline": "realtime",
+                    "cpu-used": "8",
+                    "lag-in-frames": "0",
+                    "error-resilient": "1",
+                    "threads": "4",
+                    "tune-content": "screen",
+                    "row-mt": "1",
+                    "crf": crf,
+                }
+            else:
+                av_codec_name = "libvpx"
+                pix_fmt = "yuv420p"
+                qmin, qmax, crf, bit_rate = (2, 14, "6", 4_500_000) if jpeg_quality >= 86 else (4, 20, "12", 3_200_000)
+                enc_opts = {
+                    "deadline": "realtime",
+                    "cpu-used": "5",
+                    "lag-in-frames": "0",
+                    "error-resilient": "1",
+                    "threads": "4",
+                    "crf": crf,
+                }
+
+            vp_cur_meta = (req_codec, mon["id"], screen_w, screen_h, vp_w, vp_h, qmax)
+            vp_key = (req_codec, mon["id"], vp_w, vp_h, qmax)
+            with self._stream_lock:
+                ref_raw = self._stream_ref_raw
+                need_kf = (
+                    bool(force_keyframe)
+                    or ref_raw is None
+                    or self._stream_ref_meta != vp_cur_meta
+                    or self._vp8_ctx is None
+                    or self._vp8_meta != vp_key
+                    or self._stream_patches_since_kf >= 300
+                )
+                if not need_kf and ref_raw is not None:
+                    if ImageChops.difference(ref_raw, raw_img).getbbox() is None:
+                        return None
+
+                try:
+                    if vp_w != screen_w or vp_h != screen_h:
+                        vp_img = raw_img.resize((vp_w, vp_h), Image.Resampling.BICUBIC)
+                    else:
+                        vp_img = raw_img
+
+                    if self._vp8_ctx is None or self._vp8_meta != vp_key:
+                        ctx = av.CodecContext.create(av_codec_name, "w")
+                        ctx.width = vp_w
+                        ctx.height = vp_h
+                        ctx.pix_fmt = pix_fmt
+                        ctx.time_base = fractions.Fraction(1, 30)
+                        ctx.framerate = fractions.Fraction(30, 1)
+                        ctx.bit_rate = bit_rate
+                        ctx.qmin = qmin
+                        ctx.qmax = qmax
+                        ctx.gop_size = 300
+                        ctx.options = enc_opts
+                        ctx.open()
+                        self._vp8_ctx = ctx
+                        self._vp8_meta = vp_key
+                        self._vp8_pts = 0
+                        need_kf = True
+
+                    vf = av.VideoFrame.from_image(vp_img).reformat(format=pix_fmt)
+                    self._vp8_pts += 1
+                    vf.pts = self._vp8_pts
+                    if need_kf:
+                        vf.pict_type = av.video.frame.PictureType.I
+                    pkts = self._vp8_ctx.encode(vf)
+                    if not pkts:
+                        return None
+                    raw_bytes = b"".join(bytes(p) for p in pkts)
+                    is_kf = any(bool(p.is_keyframe) for p in pkts)
+                    b64 = base64.b64encode(raw_bytes).decode("ascii")
+
+                    self._stream_ref_raw = raw_img
+                    self._stream_ref_meta = vp_cur_meta
+                    self._stream_seq += 1
+                    self._stream_patches_since_kf = 0 if is_kf else (self._stream_patches_since_kf + 1)
+                    return {
+                        "seq": self._stream_seq,
+                        "codec": req_codec,
+                        "keyframe": is_kf,
+                        "vp8Base64": b64,
+                        "width": vp_w,
+                        "height": vp_h,
+                        "screenWidth": screen_w,
+                        "screenHeight": screen_h,
+                        "screenId": mon["id"],
+                        "monitors": monitors_meta,
+                        "ts": int(self._now_ms()),
+                    }
+                except Exception:
+                    self._vp8_ctx = None
+                    self._vp8_meta = None
+                    self._vp8_pts = 0
+
+        cur_meta = (mon["id"], screen_w, screen_h, out_w, out_h)
+
+        with self._stream_lock:
+            ref_raw = self._stream_ref_raw
+            need_kf = (
+                bool(force_keyframe)
+                or ref_raw is None
+                or self._stream_ref_meta != cur_meta
+                or self._stream_patches_since_kf >= 90
+            )
+
+            if not need_kf and ref_raw is not None:
+                diff_bbox = ImageChops.difference(ref_raw, raw_img).getbbox()
+                if diff_bbox is None:
+                    return None
+
+                bx0, by0, bx1, by1 = diff_bbox
+                dirty_area = max(1, (bx1 - bx0) * (by1 - by0))
+                if dirty_area <= 0.55 * (screen_w * screen_h):
+                    scale_x = out_w / float(screen_w)
+                    scale_y = out_h / float(screen_h)
+                    px0 = max(0, int(math.floor(bx0 * scale_x)) - 4)
+                    py0 = max(0, int(math.floor(by0 * scale_y)) - 4)
+                    px1 = min(out_w, int(math.ceil(bx1 * scale_x)) + 4)
+                    py1 = min(out_h, int(math.ceil(by1 * scale_y)) + 4)
+                    pw = max(1, px1 - px0)
+                    ph = max(1, py1 - py0)
+
+                    if out_w == screen_w and out_h == screen_h:
+                        patch_img = raw_img.crop((px0, py0, px1, py1))
+                    else:
+                        sx0 = max(0, int(round(px0 / scale_x)))
+                        sy0 = max(0, int(round(py0 / scale_y)))
+                        sx1 = min(screen_w, max(sx0 + 1, int(round(px1 / scale_x))))
+                        sy1 = min(screen_h, max(sy0 + 1, int(round(py1 / scale_y))))
+                        patch_img = raw_img.crop((sx0, sy0, sx1, sy1)).resize((pw, ph), Image.Resampling.BILINEAR)
+
+                    buf = io.BytesIO()
+                    patch_q = min(90, max(60, jpeg_quality))
+                    patch_sub = 0 if (pw * ph) <= 260_000 and patch_q >= 75 else 2
+                    patch_img.save(buf, format="JPEG", quality=patch_q, subsampling=patch_sub, optimize=False)
+                    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+                    self._stream_ref_raw = raw_img
+                    self._stream_seq += 1
+                    self._stream_patches_since_kf += 1
+                    return {
+                        "seq": self._stream_seq,
+                        "keyframe": False,
+                        "patch": {"x": px0, "y": py0, "w": pw, "h": ph},
+                        "jpegBase64": b64,
+                        "width": out_w,
+                        "height": out_h,
+                        "screenWidth": screen_w,
+                        "screenHeight": screen_h,
+                        "screenId": mon["id"],
+                        "monitors": monitors_meta,
+                        "ts": int(self._now_ms()),
+                    }
+
+            if out_w != screen_w or out_h != screen_h:
+                out_img = raw_img.resize((out_w, out_h), Image.Resampling.BILINEAR)
+            else:
+                out_img = raw_img
+
+            buf = io.BytesIO()
+            kf_q = min(82, max(35, jpeg_quality - 4))
+            out_img.save(buf, format="JPEG", quality=kf_q, subsampling=2, optimize=False)
+            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+            self._stream_ref_raw = raw_img
+            self._stream_ref_meta = cur_meta
+            self._stream_seq += 1
+            self._stream_patches_since_kf = 0
+            return {
+                "seq": self._stream_seq,
+                "keyframe": True,
+                "jpegBase64": b64,
+                "width": out_w,
+                "height": out_h,
+                "screenWidth": screen_w,
+                "screenHeight": screen_h,
+                "screenId": mon["id"],
+                "monitors": monitors_meta,
+                "ts": int(self._now_ms()),
+            }
 
     def _move_if_coords(self, params: dict[str, Any]) -> None:
         x = params.get("x")

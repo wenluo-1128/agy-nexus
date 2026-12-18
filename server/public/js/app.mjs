@@ -97,6 +97,12 @@ function buildConvDetailRecord(detail, prev = null, mode = 'initial') {
     }
   }
 
+  const foldBeforeStepIndex =
+    mode === 'older'
+      ? prev?.foldBeforeStepIndex ??
+        (prev && Number.isFinite(Number(prev.oldestStepIndex)) ? Number(prev.oldestStepIndex) : null)
+      : prev?.foldBeforeStepIndex ?? null;
+
   return {
     conversation: detail?.conversation || prev?.conversation || null,
     steps,
@@ -108,13 +114,22 @@ function buildConvDetailRecord(detail, prev = null, mode = 'initial') {
     hasMore,
     oldestStepIndex,
     lastStepIndex,
+    foldBeforeStepIndex,
   };
 }
 
 function registerServiceWorker() {
-  if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
-  }
+  if (!('serviceWorker' in navigator)) return;
+  const hadController = Boolean(navigator.serviceWorker.controller);
+  let swRefreshing = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || swRefreshing) return;
+    swRefreshing = true;
+    window.location.reload();
+  });
+  navigator.serviceWorker.register('/sw.js').then((reg) => {
+    reg.update?.().catch(() => {});
+  }).catch(() => {});
 }
 
 function boot() {
@@ -153,9 +168,9 @@ function boot() {
     pipWidth: loadSavedPipWidth(),
     monitorUnlocked: false,
     monitorExpiresAt: null,
-    monitorMaxWidth: 1600,
-    monitorQuality: 84,
-    monitorFps: 2,
+    monitorMaxWidth: 2560,
+    monitorQuality: 93,
+    monitorFps: 3,
     monitorScreenId: '0',
     monitorScreens: [],
     deferredInstallPrompt: null,
@@ -177,11 +192,46 @@ function boot() {
   let activeReloadInFlight = null;
 
   // Decoupled desktop frame bus (zero global store churn per video frame)
+  const SUPPORTS_VP8_WEBCODECS =
+    typeof globalThis.VideoDecoder === 'function' && typeof globalThis.EncodedVideoChunk === 'function';
+  let preferredDesktopCodec = SUPPORTS_VP8_WEBCODECS ? 'vp8' : '';
+  if (SUPPORTS_VP8_WEBCODECS && typeof globalThis.VideoDecoder.isConfigSupported === 'function') {
+    (async () => {
+      for (const [tier, wc] of [
+        ['vp9_444', 'vp09.01.10.08'],
+        ['vp9', 'vp09.00.10.08'],
+        ['vp8', 'vp8'],
+      ]) {
+        try {
+          const res = await globalThis.VideoDecoder.isConfigSupported({
+            codec: wc,
+            optimizeForLatency: true,
+          });
+          if (res?.supported) {
+            if (preferredDesktopCodec !== tier) {
+              preferredDesktopCodec = tier;
+              actions?.syncDesktopStream?.();
+            }
+            return;
+          }
+        } catch {
+          // try next tier
+        }
+      }
+    })();
+  }
   let latestDesktopFrame = null;
+  let latestFullKeyframe = null;
+  let p2pDesktopActive = false;
+  let p2pControlSender = null;
+  let p2pParamsUpdater = null;
   const frameSubscribers = new Set();
   function publishDesktopFrame(frame) {
-    if (!frame || !frame.jpegBase64) return;
+    if (!frame || (!frame.jpegBase64 && !frame.vp8Base64)) return;
     latestDesktopFrame = frame;
+    if (frame.jpegBase64 && !frame.patch) {
+      latestFullKeyframe = frame;
+    }
     for (const fn of frameSubscribers) {
       try {
         fn(frame);
@@ -318,13 +368,49 @@ function boot() {
       const wantsStream = !hidden && st.authenticated && (st.activeTab === 'monitor' || st.pipOpen);
       const isPipOnly = st.pipOpen && st.activeTab !== 'monitor';
       const pipLarge = isPipOnly && (st.pipWidth || 220) >= 320;
+      const targetFps = isPipOnly ? Math.max(3, Math.min(30, st.monitorFps || 30)) : st.monitorFps;
+      const targetQuality = isPipOnly ? (pipLarge ? 90 : 86) : st.monitorQuality;
+      const targetMaxWidth = isPipOnly ? (pipLarge ? 1920 : 1280) : st.monitorMaxWidth;
+      const targetScreenId = st.monitorScreenId || '0';
+
+      if (wantsStream && p2pDesktopActive && typeof p2pParamsUpdater === 'function') {
+        p2pParamsUpdater({ fps: targetFps, maxWidth: targetMaxWidth, screenId: targetScreenId });
+      }
+
+      // Pause cloud WebSocket frame relay when direct WebRTC P2P video is actively playing (0 KB/s cloud relay!)
       socket.subscribeDesktop({
-        enabled: wantsStream,
-        fps: isPipOnly ? 1.5 : st.monitorFps,
-        quality: isPipOnly ? (pipLarge ? 86 : 82) : st.monitorQuality,
-        maxWidth: isPipOnly ? (pipLarge ? 1600 : 1280) : st.monitorMaxWidth,
-        screenId: st.monitorScreenId || '0',
+        enabled: Boolean(wantsStream && !p2pDesktopActive),
+        fps: targetFps,
+        quality: targetQuality,
+        maxWidth: targetMaxWidth,
+        screenId: targetScreenId,
+        preferVp8: Boolean(preferredDesktopCodec),
+        videoCodec: preferredDesktopCodec,
       });
+    },
+
+    downgradeDesktopCodec() {
+      const next =
+        preferredDesktopCodec === 'vp9_444'
+          ? 'vp9'
+          : preferredDesktopCodec === 'vp9'
+          ? 'vp8'
+          : '';
+      if (next !== preferredDesktopCodec) {
+        preferredDesktopCodec = next;
+        actions.syncDesktopStream();
+      }
+    },
+
+    setP2pDesktopBridge({ active = false, sendControl = null, updateParams = null } = {}) {
+      const nextActive = Boolean(active);
+      const changed = p2pDesktopActive !== nextActive;
+      p2pDesktopActive = nextActive;
+      p2pControlSender = nextActive && typeof sendControl === 'function' ? sendControl : null;
+      p2pParamsUpdater = nextActive && typeof updateParams === 'function' ? updateParams : null;
+      if (changed) {
+        actions.syncDesktopStream();
+      }
     },
 
     subscribeDesktopFrame(fn) {
@@ -350,6 +436,14 @@ function boot() {
       publishDesktopFrame(frame);
     },
 
+    ackDesktopFrame(seq) {
+      if (socket) socket.ackDesktopFrame(seq);
+    },
+
+    requestDesktopKeyframe() {
+      if (socket) socket.requestDesktopKeyframe();
+    },
+
     togglePip() {
       const next = !store.getState().pipOpen;
       store.setState({ pipOpen: next });
@@ -373,7 +467,7 @@ function boot() {
           jpegBase64 = snap?.jpegBase64 || '';
           if (snap?.jpegBase64) publishDesktopFrame(snap);
         } catch {
-          jpegBase64 = latestDesktopFrame?.jpegBase64 || '';
+          jpegBase64 = latestFullKeyframe?.jpegBase64 || '';
         }
         if (!jpegBase64) {
           throw new Error('暂未获取到桌面画面，请稍后重试');
@@ -448,6 +542,9 @@ function boot() {
         ...payload,
         ...(payload?.screenId ? {} : { screenId: st.monitorScreenId || '0' }),
       };
+      if (p2pDesktopActive && p2pControlSender && p2pControlSender(fullPayload)) {
+        return;
+      }
       const sent = socket ? socket.sendDesktopInput(fullPayload) : false;
       if (!sent) {
         api.desktopControl(fullPayload).catch((err) => {
@@ -622,7 +719,7 @@ function boot() {
       try {
         const detail = await api.getConversation(id, undefined, {
           beforeStepIndex: oldest,
-          limit: 60,
+          limit: 180,
         });
         const nextRec = buildConvDetailRecord(detail, cached, 'older');
         convDetailCache.set(id, nextRec);
@@ -645,6 +742,29 @@ function boot() {
     jumpToConversation(id) {
       if (!id) return;
       actions.selectConversation(id);
+    },
+
+    applyThinkingTranslations(cid, items) {
+      if (!cid || !Array.isArray(items) || items.length === 0) return;
+      const patchSteps = items
+        .filter((it) => it && it.thinkingZh)
+        .map((it) => ({
+          stepIndex: it.stepIndex,
+          thinkingZh: it.thinkingZh,
+          thinkingTranslating: false,
+          thinkingTranslateError: '',
+        }));
+      if (patchSteps.length === 0) return;
+      const st = store.getState();
+      const baseRec =
+        (st.activeConversationId === cid ? st.activeConversation : null) || convDetailCache.get(cid);
+      if (baseRec) {
+        const updatedRec = buildConvDetailRecord({ steps: patchSteps }, baseRec, 'tail');
+        convDetailCache.set(cid, updatedRec);
+        if (st.activeConversationId === cid) {
+          store.setState({ activeConversation: updatedRec });
+        }
+      }
     },
 
     clearActiveConversation() {
@@ -744,6 +864,10 @@ function boot() {
       pendingAttachmentQueue = [];
       convDetailCache.clear();
       latestDesktopFrame = null;
+      latestFullKeyframe = null;
+      p2pDesktopActive = false;
+      p2pControlSender = null;
+      p2pParamsUpdater = null;
       lastNotifiedSeq = 0;
       recentCompletedToastAt.clear();
       try {
@@ -1003,7 +1127,7 @@ function boot() {
           return;
         }
 
-        if (event === 'desktop.frame' && data?.jpegBase64) {
+        if (event === 'desktop.frame' && (data?.jpegBase64 || data?.vp8Base64)) {
           publishDesktopFrame(data);
           const st = store.getState();
           if (Array.isArray(data.monitors) && data.monitors.length > 0) {

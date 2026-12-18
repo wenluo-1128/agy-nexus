@@ -1,4 +1,4 @@
-const CACHE_NAME = 'agy-nexus-shell-v9';
+const CACHE_NAME = 'agy-nexus-shell-v17';
 const SHELL_ASSETS = [
   '/',
   '/index.html',
@@ -27,7 +27,15 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
       .open(CACHE_NAME)
-      .then((cache) => cache.addAll(SHELL_ASSETS).catch(() => {}))
+      .then((cache) =>
+        Promise.all(
+          SHELL_ASSETS.map((assetUrl) =>
+            fetch(new Request(assetUrl, { cache: 'reload' }))
+              .then((res) => (res && res.ok ? cache.put(assetUrl, res) : null))
+              .catch(() => null)
+          )
+        )
+      )
       .then(() => self.skipWaiting())
   );
 });

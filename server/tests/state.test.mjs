@@ -7,6 +7,7 @@ import {
   createLruCache,
   createStore,
   dedupePendingMessages,
+  extractClipboardFiles,
   filterConversations,
   findFleetForConversation,
   formatModelChipLabel,
@@ -29,7 +30,7 @@ test('filterConversations filters by project, running state, archive flag, searc
     {
       id: 'c1',
       projectId: 'p-demo',
-      projectName: 'admin',
+      projectName: 'demo',
       title: '部署 AGY Nexus',
       summary: '云端中继搭建',
       runState: 'RUN_STATE_IDLE',
@@ -40,7 +41,7 @@ test('filterConversations filters by project, running state, archive flag, searc
     {
       id: 'c2',
       projectId: 'p-demo',
-      projectName: 'admin',
+      projectName: 'demo',
       title: '前端 PWA 开发',
       summary: '极简暗黑界面',
       runState: 'RUN_STATE_RUNNING',
@@ -50,8 +51,8 @@ test('filterConversations filters by project, running state, archive flag, searc
     },
     {
       id: 'c3',
-      projectId: 'p-zt',
-      projectName: 'zt',
+      projectId: 'p-beta',
+      projectName: 'beta',
       title: '数据爬取',
       summary: '抓取测试',
       runState: 'RUN_STATE_RUNNING',
@@ -62,7 +63,7 @@ test('filterConversations filters by project, running state, archive flag, searc
     {
       id: 'c4',
       projectId: 'p-demo',
-      projectName: 'admin',
+      projectName: 'demo',
       title: '旧版归档任务',
       summary: '已归档',
       runState: 'RUN_STATE_IDLE',
@@ -208,7 +209,7 @@ test('groupTimelineItems collapses consecutive GENERIC and tool-only steps into 
     { stepIndex: 6, type: 'ASSISTANT', content: '测试已全部检查完毕，发现 1 处异常。' },
   ];
 
-  const grouped = groupTimelineItems(steps);
+  const grouped = groupTimelineItems(steps, { foldProcessDetails: false });
   assert.deepEqual(
     grouped.map((g) => g.kind),
     ['user', 'exec-group', 'system', 'assistant']
@@ -219,6 +220,14 @@ test('groupTimelineItems collapses consecutive GENERIC and tool-only steps into 
   assert.equal(execGroup.count, 4);
   assert.equal(execGroup.hasError, true);
   assert.equal(execGroup.hasRunning, false);
+
+  // Default whole-conversation mode folds all thinking & tools into process-fold, leaving only user + fold + final prose
+  const foldedByDefault = groupTimelineItems(steps);
+  assert.deepEqual(
+    foldedByDefault.map((g) => g.kind),
+    ['user', 'process-fold', 'assistant']
+  );
+  assert.equal(foldedByDefault[2].hideProcessDetails, true);
 });
 
 test('dedupePendingMessages drops synced optimistic bubbles and preserves failed items for retry', () => {
@@ -277,7 +286,7 @@ test('groupTimelineItems collapses CHECKPOINT compaction into divider and hides 
     { stepIndex: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', content: '已经定位完成。' },
   ];
 
-  const grouped = groupTimelineItems(steps);
+  const grouped = groupTimelineItems(steps, { foldProcessDetails: false });
   assert.deepEqual(
     grouped.map((g) => g.kind),
     ['user', 'checkpoint', 'assistant']
@@ -394,6 +403,103 @@ test('createLruCache evicts least-recently-used entries beyond maxSize and refre
   assert.equal(cache.size(), 1);
   cache.clear();
   assert.equal(cache.size(), 0);
+});
+
+test('groupTimelineItems with foldBeforeStepIndex exposes only user & model prose and nests thinking/tools into 3-level process-fold', () => {
+  const steps = [
+    // Older Turn 1 (steps 0..4, < foldBeforeStepIndex=10)
+    { stepIndex: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '检查目录结构' },
+    {
+      stepIndex: 1,
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      thinking: 'Inspect directory first',
+      thinkingZh: '先检查目录结构',
+      content: '我先去看看根目录。',
+      toolCalls: [{ name: 'list_dir', args: { path: '/app' }, output: 'ok', exitCode: 0 }],
+    },
+    { stepIndex: 2, type: 'GENERIC', source: 'MODEL', content: 'file1.js\nfile2.js', exitCode: 0 },
+    {
+      stepIndex: 3,
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      thinking: 'Ready to summarize',
+      thinkingZh: '整理最终答复',
+      content: '我看完了，项目核心只有两个文件。',
+      toolCalls: [],
+    },
+    // Older Turn 2 with final step carrying a trailing toolCall (steps 4..6, < 10)
+    { stepIndex: 4, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '继续处理' },
+    {
+      stepIndex: 5,
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      thinking: 'Ask clarifying option',
+      thinkingZh: '准备给出总结方案',
+      content: '方案已整理完成，请选择下一步：',
+      toolCalls: [{ name: 'ask_question', args: { q: '确认？' }, exitCode: 0 }],
+    },
+    // Current window (>= 10): stays normal live behavior
+    { stepIndex: 10, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '最新提问' },
+    {
+      stepIndex: 11,
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      thinking: 'Live thinking',
+      thinkingZh: '最新思考',
+      content: '最新正文回复',
+      toolCalls: [{ name: 'read_file', exitCode: 0 }],
+    },
+  ];
+
+  const grouped = groupTimelineItems(steps);
+  assert.deepEqual(
+    grouped.map((g) => g.kind),
+    ['user', 'process-fold', 'assistant', 'user', 'process-fold', 'assistant', 'user', 'process-fold', 'assistant']
+  );
+
+  // Turn 1 fold groups consecutive tool/exec into compact rows matching Picture-2 breakdown
+  const fold1 = grouped[1];
+  assert.equal(fold1.thinkingCount, 2);
+  assert.equal(fold1.toolCount, 2); // list_dir tool + GENERIC exec
+  assert.equal(fold1.noteCount, 1); // step #1 short narration
+  assert.deepEqual(
+    fold1.entries.map((e) => e.kind),
+    ['thinking', 'step-note', 'exec-group', 'thinking']
+  );
+  assert.equal(grouped[2].kind, 'assistant');
+  assert.equal(grouped[2].step.stepIndex, 3);
+  assert.equal(grouped[2].hideProcessDetails, true);
+
+  // Turn 2 fold keeps step 5's thinking & toolCall inside fold while exposing step 5's prose
+  const fold2 = grouped[4];
+  assert.equal(fold2.thinkingCount, 1);
+  assert.equal(fold2.toolCount, 1);
+  assert.equal(grouped[5].step.stepIndex, 5);
+  assert.equal(grouped[5].hideProcessDetails, true);
+
+  // Latest turn also folds thinking & tools by default so main chat only shows final prose until clicked
+  assert.equal(grouped[7].kind, 'process-fold');
+  assert.equal(grouped[8].hideProcessDetails, true);
+});
+
+test('extractClipboardFiles extracts deduplicated files and renames generic pasted screenshot blobs uniquely', () => {
+  const shot = new File([new Uint8Array([1, 2, 3])], 'image.png', { type: 'image/png' });
+  const doc = new File([new Uint8Array([4, 5])], 'notes.md', { type: 'text/markdown' });
+  const fakeClipboard = {
+    items: [
+      { kind: 'string', type: 'text/plain', getAsFile: () => null },
+      { kind: 'file', type: 'image/png', getAsFile: () => shot },
+      { kind: 'file', type: 'text/markdown', getAsFile: () => doc },
+    ],
+    files: [shot, doc],
+  };
+
+  const extracted = extractClipboardFiles(fakeClipboard, { now: new Date(2026, 11, 18, 14, 20, 5) });
+  assert.equal(extracted.length, 2);
+  assert.match(extracted[0].name, /^paste-20261218-142005-1\.png$/);
+  assert.equal(extracted[1].name, 'notes.md');
+  assert.equal(extractClipboardFiles(null).length, 0);
 });
 
 test('normalizeServerDomainInput validates and normalizes HTTPS server domains and rejects unsafe URLs', () => {

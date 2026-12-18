@@ -27,6 +27,7 @@ from agy_bridge.antigravity_api import (
 from agy_bridge.config import BridgeConfig
 from agy_bridge.conversation_stopper import ConversationStopper
 from agy_bridge.desktop_control import DesktopController
+from agy_bridge.webrtc_p2p import DesktopWebRtcManager
 from agy_bridge.fleet_orchestrator import FleetOrchestrator
 from agy_bridge.quota import QuotaService
 from agy_bridge.thought_translator import AsyncThoughtTranslator, is_mostly_chinese
@@ -89,6 +90,8 @@ class DesktopStreamState:
     quality: int = 84
     max_width: int = 1600
     screen_id: str = "0"
+    prefer_vp8: bool = False
+    video_codec: str = ""
 
 
 class BridgeDispatcher:
@@ -129,6 +132,12 @@ class BridgeDispatcher:
         self.watch_wake_event = asyncio.Event()
         self.desktop_stream_state = DesktopStreamState()
         self.desktop_wake_event = asyncio.Event()
+        self.desktop_burst_until: float = 0.0
+        self.desktop_force_keyframe: bool = True
+        self.desktop_last_sent_seq: int = 0
+        self.desktop_last_acked_seq: int = 0
+        self.desktop_ack_event = asyncio.Event()
+        self.webrtc_manager = DesktopWebRtcManager(desktop_controller=desktop_controller)
 
         if conversation_stopper is not None:
             self.conversation_stopper = conversation_stopper
@@ -167,10 +176,40 @@ class BridgeDispatcher:
             "voice.transcribe": self._rpc_voice_transcribe,
         }
 
+    def trigger_desktop_burst(self, duration_sec: float = 0.6) -> None:
+        """Temporarily boost frame stream rate and wake sleep loop right after remote input."""
+        until = self._now_monotonic() + max(0.05, float(duration_sec or 0.6))
+        if until > self.desktop_burst_until:
+            self.desktop_burst_until = until
+        self.desktop_wake_event.set()
+        self.webrtc_manager.wake_tracks(duration_sec)
+
+    def on_desktop_ack(self, seq: Any) -> None:
+        """Advance end-to-end client ACK watermark to prevent cloud proxy bufferbloat."""
+        try:
+            ack_num = int(seq)
+        except (TypeError, ValueError):
+            return
+        if ack_num > self.desktop_last_acked_seq:
+            self.desktop_last_acked_seq = ack_num
+        self.desktop_ack_event.set()
+
+    def request_desktop_keyframe(self) -> None:
+        self.desktop_force_keyframe = True
+        self.desktop_last_acked_seq = self.desktop_last_sent_seq
+        self.desktop_ack_event.set()
+        self.desktop_wake_event.set()
+
     def reset_live_streams(self) -> None:
         self.watched_conversation_ids = []
         self.desktop_stream_state.enabled = False
+        self.desktop_force_keyframe = True
+        self.desktop_last_acked_seq = self.desktop_last_sent_seq
+        self.desktop_ack_event.set()
         self.desktop_wake_event.clear()
+        self.webrtc_manager.schedule_close_all()
+        if hasattr(self.desktop_controller, "reset_stream_reference"):
+            self.desktop_controller.reset_stream_reference()
         if hasattr(self.desktop_controller, "disarm"):
             self.desktop_controller.disarm()
 
@@ -335,11 +374,11 @@ class BridgeDispatcher:
         return {"conversations": convs}
 
     def enrich_steps_with_thoughts(self, cid: str, steps: list[dict[str, Any]]) -> None:
-        """Non-blocking thought enrichment: fill cached/Chinese thoughts or enqueue background translation."""
+        """Lazy thought enrichment: fill cached/Chinese thoughts without eager background translation."""
+        _ = cid
         for step in steps:
             thinking = str(step.get("thinking") or "")
             thinking_zh = step.get("thinkingZh")
-            step_index = step.get("stepIndex")
             if not thinking.strip():
                 step["thinkingTranslating"] = False
                 continue
@@ -356,9 +395,7 @@ class BridgeDispatcher:
                     step["thinkingZh"] = cached
                     step["thinkingTranslating"] = False
                 else:
-                    step["thinkingTranslating"] = True
-                    if isinstance(step_index, int) and not isinstance(step_index, bool):
-                        self.thought_translator.enqueue(cid, step_index, thinking)
+                    step["thinkingTranslating"] = False
             else:
                 step["thinkingTranslating"] = False
 
@@ -491,6 +528,7 @@ class BridgeDispatcher:
 
         transcript = await asyncio.to_thread(self.transcript_reader.read_transcript, cid)
         queued = 0
+        cached_translations: list[dict[str, Any]] = []
         for step in transcript["steps"]:
             idx = step.get("stepIndex")
             if not isinstance(idx, int) or isinstance(idx, bool):
@@ -498,13 +536,20 @@ class BridgeDispatcher:
             if target_indices is not None and idx not in target_indices:
                 continue
             thinking = str(step.get("thinking") or "")
-            if not thinking.strip() or is_mostly_chinese(thinking):
+            if not thinking.strip():
                 continue
-            if not force and (step.get("thinkingZh") or self.thought_translator.lookup_cached(thinking)):
+            if is_mostly_chinese(thinking):
+                cached_translations.append({"stepIndex": idx, "thinkingZh": thinking})
                 continue
-            if self.thought_translator.enqueue(cid, idx, thinking, force=force):
+            if not force:
+                existing_zh = step.get("thinkingZh") or self.thought_translator.lookup_cached(thinking)
+                if existing_zh:
+                    cached_translations.append({"stepIndex": idx, "thinkingZh": str(existing_zh)})
+                    continue
+            # Explicit on-demand expand/retry always bypasses stale background failure cooldowns
+            if self.thought_translator.enqueue(cid, idx, thinking, force=True):
                 queued += 1
-        return {"ok": True, "queued": queued}
+        return {"ok": True, "queued": queued, "translations": cached_translations}
 
     async def _rpc_fleet_launch(self, params: dict[str, Any]) -> dict[str, Any]:
         return await self.fleet_orchestrator.launch(params)
@@ -554,7 +599,13 @@ class BridgeDispatcher:
         return await asyncio.to_thread(snap_fn, **kwargs)
 
     async def _rpc_desktop_control(self, params: dict[str, Any]) -> dict[str, Any]:
-        return await asyncio.to_thread(self.desktop_controller.control, params)
+        action = str(params.get("action") or "").strip().lower()
+        if action != "type":
+            res = self.desktop_controller.control(params)
+        else:
+            res = await asyncio.to_thread(self.desktop_controller.control, params)
+        self.trigger_desktop_burst(0.6)
+        return res
 
     async def _rpc_desktop_arm(self, params: dict[str, Any]) -> dict[str, Any]:
         armed = bool(params.get("armed", False))
@@ -588,24 +639,63 @@ class BridgeDispatcher:
         return {"ok": True}
 
     async def _rpc_desktop_stream(self, params: dict[str, Any]) -> dict[str, Any]:
+        webrtc_action = str(params.get("webrtcAction") or "").strip().lower()
+        if webrtc_action == "offer":
+            fps_req = max(1.0, min(60.0, float(params.get("fps") or 30.0)))
+            mw_req = max(480, min(2560, int(params.get("maxWidth") or 1920)))
+            sid_req = str(params.get("screenId") or "0").strip() or "0"
+            if hasattr(self.desktop_controller, "set_screen"):
+                sid_req = self.desktop_controller.set_screen(sid_req)
+            return await self.webrtc_manager.accept_offer(
+                sdp=str(params.get("sdp") or ""),
+                sdp_type=str(params.get("type") or "offer"),
+                fps=fps_req,
+                max_width=mw_req,
+                screen_id=sid_req,
+            )
+        if webrtc_action == "close":
+            await self.webrtc_manager.close_all()
+            return {"ok": True}
+
         enabled = bool(params.get("enabled", False))
-        fps = max(0.5, min(5.0, float(params.get("fps") or 1.5)))
+        fps = max(0.5, min(60.0, float(params.get("fps") or 1.5)))
         quality = max(20, min(95, int(params.get("quality") or 84)))
         max_width = max(480, min(2560, int(params.get("maxWidth") or 1600)))
         screen_id = str(params.get("screenId") or "0").strip() or "0"
+        prefer_vp8 = bool(params.get("preferVp8", False))
+        raw_vc = str(params.get("videoCodec") or "").strip().lower()
+        video_codec = raw_vc if raw_vc in {"vp9_444", "vp9", "vp8"} else ("vp8" if prefer_vp8 else "")
         if hasattr(self.desktop_controller, "set_screen"):
             screen_id = self.desktop_controller.set_screen(screen_id)
 
+        self.webrtc_manager.update_stream_params(fps=fps, max_width=max_width, screen_id=screen_id)
+
+        prev = self.desktop_stream_state
+        need_kf = (
+            bool(params.get("forceKeyframe"))
+            or (enabled and not prev.enabled)
+            or prev.screen_id != screen_id
+            or prev.max_width != max_width
+            or prev.quality != quality
+            or prev.prefer_vp8 != prefer_vp8
+            or prev.video_codec != video_codec
+        )
         self.desktop_stream_state = DesktopStreamState(
             enabled=enabled,
             fps=fps,
             quality=quality,
             max_width=max_width,
             screen_id=screen_id,
+            prefer_vp8=prefer_vp8,
+            video_codec=video_codec,
         )
         if enabled:
-            self.desktop_wake_event.set()
+            if need_kf:
+                self.request_desktop_keyframe()
+            else:
+                self.desktop_wake_event.set()
         else:
+            self.desktop_force_keyframe = True
             self.desktop_wake_event.clear()
         return {"ok": True}
 
@@ -692,6 +782,7 @@ class BridgeRunner:
 
     def stop(self) -> None:
         self._stop_event.set()
+        self.dispatcher.webrtc_manager.schedule_close_all()
         if self.dispatcher.thought_translator is not None:
             self.dispatcher.thought_translator.close()
 
@@ -809,12 +900,15 @@ class BridgeRunner:
                     await self._send_json(ws, {"type": "pong", "ts": msg.get("ts") or int(time.time() * 1000)})
                 elif mtype == "pong":
                     continue
+                elif mtype == "desktop.ack":
+                    self.dispatcher.on_desktop_ack(msg.get("seq"))
+                    continue
                 elif mtype == "rpc.req":
                     req_id = str(msg.get("id") or "")
                     method = str(msg.get("method") or "")
                     params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-                    if method == "desktop.arm":
-                        # Apply lease arm/disarm inline so subsequent desktop.control frames never race
+                    if method in ("desktop.arm", "desktop.control"):
+                        # Fast-path desktop arm/input inline without waiting on RPC semaphore or worker queue
                         res = await self.dispatcher.handle_rpc(req_id, method, params)
                         if req_id and not req_id.startswith("auto-"):
                             try:
@@ -995,24 +1089,70 @@ class BridgeRunner:
                 pass
 
     async def _desktop_stream_loop(self, ws: Any) -> None:
-        """On-demand desktop frame streamer: sleeps with ZERO CPU when disabled."""
+        """On-demand desktop frame streamer: dirty-rect delta encoding + 2-frame end-to-end ACK flow control."""
         while not self._stop_event.is_set():
             if not self.dispatcher.desktop_stream_state.enabled:
                 await self.dispatcher.desktop_wake_event.wait()
                 continue
 
+            # End-to-end window = 2 pacing: never accumulate multi-second bufferbloat in Nginx / cloud TCP queues
+            in_flight = self.dispatcher.desktop_last_sent_seq - self.dispatcher.desktop_last_acked_seq
+            if in_flight >= 2 and not self.dispatcher.desktop_force_keyframe:
+                self.dispatcher.desktop_ack_event.clear()
+                if (self.dispatcher.desktop_last_sent_seq - self.dispatcher.desktop_last_acked_seq) >= 2:
+                    try:
+                        await asyncio.wait_for(self.dispatcher.desktop_ack_event.wait(), timeout=2.5)
+                    except asyncio.TimeoutError:
+                        # Advance watermark on slow link without forcing a large keyframe snowball
+                        self.dispatcher.desktop_last_acked_seq = self.dispatcher.desktop_last_sent_seq
+                    continue
+
+            self.dispatcher.desktop_wake_event.clear()
             cfg = self.dispatcher.desktop_stream_state
             started = time.monotonic()
+            transport = getattr(ws, "transport", None)
+            if transport is not None and hasattr(transport, "get_write_buffer_size"):
+                try:
+                    if int(transport.get_write_buffer_size() or 0) > 512 * 1024:
+                        await asyncio.sleep(0.015)
+                        continue
+                except Exception:
+                    pass
             try:
-                snap_fn = self.dispatcher.desktop_controller.snapshot
-                snap_kwargs: dict[str, Any] = {
-                    "max_width": cfg.max_width,
-                    "quality": cfg.quality,
-                }
-                if "screen_id" in inspect.signature(snap_fn).parameters:
-                    snap_kwargs["screen_id"] = cfg.screen_id
-                frame = await asyncio.to_thread(snap_fn, **snap_kwargs)
-                await self._send_event(ws, "desktop.frame", frame)
+                ctrl = self.dispatcher.desktop_controller
+                force_kf = self.dispatcher.desktop_force_keyframe
+                if hasattr(ctrl, "stream_frame"):
+                    self.dispatcher.desktop_force_keyframe = False
+                    sf_fn = ctrl.stream_frame
+                    sf_kwargs: dict[str, Any] = {
+                        "max_width": cfg.max_width,
+                        "quality": cfg.quality,
+                        "screen_id": cfg.screen_id,
+                        "force_keyframe": force_kf,
+                    }
+                    if "prefer_vp8" in inspect.signature(sf_fn).parameters:
+                        sf_kwargs["prefer_vp8"] = cfg.prefer_vp8
+                    if "video_codec" in inspect.signature(sf_fn).parameters:
+                        sf_kwargs["video_codec"] = cfg.video_codec
+                    frame = await asyncio.to_thread(sf_fn, **sf_kwargs)
+                else:
+                    snap_fn = ctrl.snapshot
+                    snap_params = inspect.signature(snap_fn).parameters
+                    snap_kwargs: dict[str, Any] = {
+                        "max_width": cfg.max_width,
+                        "quality": cfg.quality,
+                    }
+                    if "screen_id" in snap_params:
+                        snap_kwargs["screen_id"] = cfg.screen_id
+                    if "fast_encode" in snap_params:
+                        snap_kwargs["fast_encode"] = True
+                    frame = await asyncio.to_thread(snap_fn, **snap_kwargs)
+
+                if frame is not None:
+                    seq_val = frame.get("seq")
+                    if isinstance(seq_val, int):
+                        self.dispatcher.desktop_last_sent_seq = seq_val
+                    await self._send_event(ws, "desktop.frame", frame)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -1021,6 +1161,15 @@ class BridgeRunner:
                 continue
 
             interval = 1.0 / max(0.5, cfg.fps)
-            elapsed = time.monotonic() - started
-            sleep_for = max(0.05, interval - elapsed)
-            await asyncio.sleep(sleep_for)
+            now = self.dispatcher._now_monotonic()
+            if now < self.dispatcher.desktop_burst_until:
+                interval = min(interval, 1.0 / 30.0)
+            remaining = interval - (time.monotonic() - started)
+            if remaining > 0.001:
+                try:
+                    await asyncio.wait_for(self.dispatcher.desktop_wake_event.wait(), timeout=remaining)
+                    await asyncio.sleep(0.008)
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(0)

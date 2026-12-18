@@ -5,6 +5,7 @@ import { renderMarkdown } from '../markdown.mjs';
 import {
   countRunningConversations,
   dedupePendingMessages,
+  extractClipboardFiles,
   filterConversations,
   findFleetForConversation,
   formatModelChipLabel,
@@ -1002,6 +1003,15 @@ function computeTimelineItemSig(item) {
       .join(',');
     return `eg|${item.count}|${item.hasError ? 1 : 0}|${item.hasRunning ? 1 : 0}|${sub}`;
   }
+  if (item.kind === 'process-fold') {
+    const esig = (item.entries || [])
+      .map((e) => {
+        const s = e.step || {};
+        return `${e.key}:${(s.content || '').length}:${(s.thinkingZh || '').length}:${(s.thinking || '').length}:${s.thinkingTranslating ? 1 : 0}:${s.thinkingTranslateError ? 1 : 0}:${e.hasError ? 1 : 0}`;
+      })
+      .join(',');
+    return `pf|${item.thinkingCount}|${item.toolCount}|${item.noteCount}|${item.hasError ? 1 : 0}|${item.foldTranslateSig || ''}|${esig}`;
+  }
   if (item.kind === 'pending') {
     return `p|${item.pending.localId}|${item.pending.status}|${item.pending.errorMsg || ''}`;
   }
@@ -1012,7 +1022,7 @@ function computeTimelineItemSig(item) {
   const tSig = (s.toolCalls || []).map((t) => `${t.name || ''}:${t.exitCode ?? ''}:${t.status || ''}`).join(',');
   const cStr = String(s.content || '');
   const zhStr = String(s.thinkingZh || '');
-  return `a|${s.stepIndex}|${cStr.length}:${cStr.slice(-24)}|${zhStr.length}:${zhStr.slice(-16)}|${(s.thinking || '').length}|${s.thinkingTranslating ? 1 : 0}|${s.thinkingTranslateError || ''}|${item.isLastThinking ? 1 : 0}|${item.retryingTranslate ? 1 : 0}|${item.translateTimedOut ? 1 : 0}|${tSig}|${s.model || ''}`;
+  return `a|${s.stepIndex}|${item.hideProcessDetails ? 1 : 0}|${cStr.length}:${cStr.slice(-24)}|${zhStr.length}:${zhStr.slice(-16)}|${(s.thinking || '').length}|${s.thinkingTranslating ? 1 : 0}|${s.thinkingTranslateError || ''}|${item.isLastThinking ? 1 : 0}|${item.translateRequested ? 1 : 0}|${item.retryingTranslate ? 1 : 0}|${item.translateTimedOut ? 1 : 0}|${tSig}|${s.model || ''}`;
 }
 
 export function createChatView({ store, actions }) {
@@ -1103,9 +1113,11 @@ export function createChatView({ store, actions }) {
     closedThinking: new Set(),
     showOriginalThinking: new Set(),
     retryingThinkingKeys: new Set(),
-    thinkingFirstSeenAt: new Map(), // `${cid}:${idx}` -> timestamp
+    requestedTranslateKeys: new Set(), // `${cid}:${idx}` -> lazy expand requested
+    thinkingFirstSeenAt: new Map(), // `${cid}:${idx}` -> timestamp when translation requested
     openTools: new Set(),
     openExecGroups: new Set(),
+    openProcessFolds: new Set(),
     attachments: [],
     sending: false,
     listening: false,
@@ -1127,6 +1139,55 @@ export function createChatView({ store, actions }) {
     welcomeAttachments: [],
     welcomeSending: false,
   };
+
+  async function requestLazyThinkingTranslation(cid, step, { force = false } = {}) {
+    if (!cid || !step) return;
+    const idx = step.stepIndex;
+    if (typeof idx !== 'number') return;
+    const hasRaw = Boolean(step.thinking && String(step.thinking).trim());
+    const hasZh = Boolean(step.thinkingZh && String(step.thinkingZh).trim());
+    if (!hasRaw || (!force && (hasZh || isLikelyChinese(step.thinking)))) return;
+
+    const reqKey = `${cid}:${idx}`;
+    const thinkKey = `t-${idx}`;
+    if (!force && (step.thinkingTranslating === true || uiState.requestedTranslateKeys.has(reqKey))) {
+      return;
+    }
+
+    uiState.requestedTranslateKeys.add(reqKey);
+    uiState.retryingThinkingKeys.add(thinkKey);
+    if (force) {
+      uiState.thinkingFirstSeenAt.set(reqKey, Date.now());
+    } else if (!uiState.thinkingFirstSeenAt.has(reqKey)) {
+      uiState.thinkingFirstSeenAt.set(reqKey, Date.now());
+    }
+    uiState.renderVersion += 1;
+    render(store.getState());
+
+    setTimeout(() => {
+      if (store.getState().activeConversationId === cid) {
+        uiState.renderVersion += 1;
+        render(store.getState());
+      }
+    }, 12_500);
+
+    try {
+      const res = await api.translateThinking(cid, { stepIndexes: [idx], force });
+      if (Array.isArray(res?.translations) && res.translations.length > 0) {
+        actions.applyThinkingTranslations?.(cid, res.translations);
+      } else if (res && res.queued === 0) {
+        await actions.reloadActiveConversation(true);
+      }
+    } catch (err) {
+      if (force) {
+        showToast(err?.message || '重试翻译失败', { type: 'error' });
+      }
+    } finally {
+      uiState.retryingThinkingKeys.delete(thinkKey);
+      uiState.renderVersion += 1;
+      render(store.getState());
+    }
+  }
 
   function refreshVoiceConfigQuietly() {
     api
@@ -1331,19 +1392,24 @@ export function createChatView({ store, actions }) {
     syncWelcomeSendState();
   }
 
-  welcomeFileInput.addEventListener('change', async () => {
-    const files = Array.from(welcomeFileInput.files || []);
-    welcomeFileInput.value = '';
-    if (files.length === 0) return;
+  async function uploadFilesIntoTarget(files, targetKey) {
+    if (!Array.isArray(files) || files.length === 0) return;
     const st = store.getState();
-    const projectId = uiState.welcomeProjectId || st.filterProjectId || st.projects?.[0]?.id || '';
+    const isWelcome = targetKey === 'welcome';
+    const conv = st.activeConversation?.conversation;
+    const projectId = isWelcome
+      ? uiState.welcomeProjectId || st.filterProjectId || st.projects?.[0]?.id || ''
+      : conv?.projectId || st.filterProjectId || st.projects?.[0]?.id || '';
+    const targetList = isWelcome ? uiState.welcomeAttachments : uiState.attachments;
+    const refreshStrip = isWelcome ? renderWelcomeAttachments : renderAttachments;
+
     for (const file of files) {
       try {
         showToast(`正在上传 ${file.name}…`);
         const contentBase64 = await fileToBase64(file);
         const previewUrl = buildLocalImagePreviewUrl(file, contentBase64);
         const uploaded = await api.uploadFile({ projectId, filename: file.name, contentBase64 });
-        uiState.welcomeAttachments.push({
+        targetList.push({
           name: uploaded.filename || file.name,
           path: uploaded.savedPath || uploaded.relPath || file.name,
           relPath: uploaded.relPath || '',
@@ -1351,12 +1417,46 @@ export function createChatView({ store, actions }) {
           isImage: Boolean(previewUrl),
           previewUrl,
         });
-        renderWelcomeAttachments();
-        showToast(`已附加 ${file.name}`, { type: 'success' });
+        refreshStrip();
+        showToast(`已附加 ${uploaded.filename || file.name}`, { type: 'success' });
       } catch (err) {
         showToast(err?.message || `上传 ${file.name} 失败`, { type: 'error' });
       }
     }
+  }
+
+  function wireClipboardAndDrop({ inputEl, cardEl, targetKey }) {
+    inputEl.addEventListener('paste', (ev) => {
+      const files = extractClipboardFiles(ev.clipboardData);
+      if (files.length === 0) return;
+      ev.preventDefault();
+      uploadFilesIntoTarget(files, targetKey);
+    });
+    if (!cardEl) return;
+    cardEl.addEventListener('dragover', (ev) => {
+      const types = Array.from(ev.dataTransfer?.types || []);
+      if (!types.includes('Files')) return;
+      ev.preventDefault();
+      cardEl.classList.add('is-drop-active');
+    });
+    cardEl.addEventListener('dragleave', (ev) => {
+      if (!cardEl.contains(ev.relatedTarget)) {
+        cardEl.classList.remove('is-drop-active');
+      }
+    });
+    cardEl.addEventListener('drop', (ev) => {
+      cardEl.classList.remove('is-drop-active');
+      const files = Array.from(ev.dataTransfer?.files || []);
+      if (files.length === 0) return;
+      ev.preventDefault();
+      uploadFilesIntoTarget(files, targetKey);
+    });
+  }
+
+  welcomeFileInput.addEventListener('change', async () => {
+    const files = Array.from(welcomeFileInput.files || []);
+    welcomeFileInput.value = '';
+    await uploadFilesIntoTarget(files, 'welcome');
   });
 
   async function dispatchWelcomeConversation() {
@@ -1414,40 +1514,43 @@ export function createChatView({ store, actions }) {
   welcomeSendBtn.addEventListener('click', dispatchWelcomeConversation);
 
   const welcomeGreetingEl = el('h1', { className: 'welcome-greeting', text: getGreetingByHour() });
+  const welcomeComposerCard = el(
+    'div',
+    { className: 'composer-card' },
+    welcomeFileInput,
+    welcomeAttachRow,
+    welcomePolishBar.barEl,
+    welcomeInput,
+    el(
+      'div',
+      { className: 'composer-bar' },
+      el(
+        'div',
+        { className: 'composer-tools' },
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'icon-btn is-compact',
+            title: '上传图片或文件',
+            'aria-label': '上传附件',
+            onClick: () => welcomeFileInput.click(),
+          },
+          createIcon('plus', 16)
+        ),
+        welcomeProjectBtn,
+        welcomeModeBtn
+      ),
+      el('div', { className: 'composer-right' }, welcomeModelBtn, welcomeVoiceControl.wrapEl, welcomeSendBtn)
+    )
+  );
+  wireClipboardAndDrop({ inputEl: welcomeInput, cardEl: welcomeComposerCard, targetKey: 'welcome' });
+
   const welcomeStage = el(
     'div',
     { className: 'welcome-stage' },
     el('div', { className: 'welcome-head' }, createBrandMark(34), welcomeGreetingEl),
-    el(
-      'div',
-      { className: 'composer-card' },
-      welcomeFileInput,
-      welcomeAttachRow,
-      welcomePolishBar.barEl,
-      welcomeInput,
-      el(
-        'div',
-        { className: 'composer-bar' },
-        el(
-          'div',
-          { className: 'composer-tools' },
-          el(
-            'button',
-            {
-              type: 'button',
-              className: 'icon-btn is-compact',
-              title: '上传图片或文件',
-              'aria-label': '上传附件',
-              onClick: () => welcomeFileInput.click(),
-            },
-            createIcon('plus', 16)
-          ),
-          welcomeProjectBtn,
-          welcomeModeBtn
-        ),
-        el('div', { className: 'composer-right' }, welcomeModelBtn, welcomeVoiceControl.wrapEl, welcomeSendBtn)
-      )
-    ),
+    welcomeComposerCard,
     el(
       'div',
       { className: 'welcome-starters' },
@@ -1610,36 +1713,7 @@ export function createChatView({ store, actions }) {
   fileInput.addEventListener('change', async () => {
     const files = Array.from(fileInput.files || []);
     fileInput.value = '';
-    if (files.length === 0) return;
-
-    const st = store.getState();
-    const conv = st.activeConversation?.conversation;
-    const projectId = conv?.projectId || st.filterProjectId || st.projects?.[0]?.id || '';
-
-    for (const file of files) {
-      try {
-        showToast(`正在上传 ${file.name}…`);
-        const contentBase64 = await fileToBase64(file);
-        const previewUrl = buildLocalImagePreviewUrl(file, contentBase64);
-        const uploaded = await api.uploadFile({
-          projectId,
-          filename: file.name,
-          contentBase64,
-        });
-        uiState.attachments.push({
-          name: uploaded.filename || file.name,
-          path: uploaded.savedPath || uploaded.relPath || file.name,
-          relPath: uploaded.relPath || '',
-          projectId,
-          isImage: Boolean(previewUrl),
-          previewUrl,
-        });
-        renderAttachments();
-        showToast(`已附加 ${file.name}`, { type: 'success' });
-      } catch (err) {
-        showToast(err?.message || `上传 ${file.name} 失败`, { type: 'error' });
-      }
-    }
+    await uploadFilesIntoTarget(files, 'chat');
   });
 
   function renderAttachments() {
@@ -2447,23 +2521,26 @@ export function createChatView({ store, actions }) {
     }
   }
 
+  const chatComposerCard = el(
+    'div',
+    { className: 'composer-card' },
+    fileInput,
+    attachRow,
+    chatPolishBar.barEl,
+    composerInput,
+    el(
+      'div',
+      { className: 'composer-bar' },
+      el('div', { className: 'composer-tools' }, attachBtn),
+      el('div', { className: 'composer-right' }, modelChipBtn, chatVoiceControl.wrapEl, stopBtn, sendBtn)
+    )
+  );
+  wireClipboardAndDrop({ inputEl: composerInput, cardEl: chatComposerCard, targetKey: 'chat' });
+
   const composerWrap = el(
     'div',
     { className: 'composer-wrap' },
-    el(
-      'div',
-      { className: 'composer-card' },
-      fileInput,
-      attachRow,
-      chatPolishBar.barEl,
-      composerInput,
-      el(
-        'div',
-        { className: 'composer-bar' },
-        el('div', { className: 'composer-tools' }, attachBtn),
-        el('div', { className: 'composer-right' }, modelChipBtn, chatVoiceControl.wrapEl, stopBtn, sendBtn)
-      )
-    )
+    chatComposerCard
   );
 
   const timelineStage = el('div', { className: 'chat-timeline-stage' }, timelineEl, scrollBottomBtn);
@@ -2788,6 +2865,360 @@ export function createChatView({ store, actions }) {
       return el('div', { className: 'msg-assistant' }, el('div', { className: 'spine-block' }, groupBtn, stepsListEl));
     }
 
+    // 3-Level Nested Process Fold for Loaded Older Messages
+    if (item.kind === 'process-fold') {
+      const fKey = item.key;
+      const isFoldOpen = uiState.openProcessFolds.has(fKey);
+      const summaryParts = [];
+      if (item.thinkingCount > 0) summaryParts.push(`${item.thinkingCount} 段思考`);
+      if (item.toolCount > 0) summaryParts.push(`${item.toolCount} 次工具操作`);
+      if (item.noteCount > 0) summaryParts.push(`${item.noteCount} 条过程记录`);
+      const foldLabel = `过程缩放 · ${summaryParts.join(' · ') || '过程详情'}`;
+      const dotCls = item.hasError ? 'status-dot is-danger' : 'status-dot is-live';
+
+      const entriesListEl = el('div', {
+        className: 'exec-steps-list',
+        style: isFoldOpen ? {} : { display: 'none' },
+      });
+
+      const makeToolDot = (code, status) => {
+        if (code === 0) return 'status-dot is-live';
+        if (typeof code === 'number' && code !== 0) return 'status-dot is-danger';
+        if (status === 'running') return 'status-dot is-pulse';
+        return 'status-dot';
+      };
+
+      const appendExpandableRow = ({ eKey, iconName, dotClass, titleText, metaText, buildBody, onToggle }) => {
+        const isEntryOpen = uiState.openTools.has(eKey);
+        const bodyContainer = buildBody(isEntryOpen);
+        const chev = el('span', { className: 'row-gap' }, createIcon(isEntryOpen ? 'chevronDown' : 'chevronRight', 11));
+        const rowBtn = el(
+          'button',
+          {
+            type: 'button',
+            className: 'exec-step-head',
+            onClick: () => {
+              const nowOpen = !uiState.openTools.has(eKey);
+              if (nowOpen) uiState.openTools.add(eKey);
+              else uiState.openTools.delete(eKey);
+              bodyContainer.style.display = nowOpen ? 'flex' : 'none';
+              clear(chev);
+              chev.appendChild(createIcon(nowOpen ? 'chevronDown' : 'chevronRight', 11));
+              if (typeof onToggle === 'function') {
+                onToggle(nowOpen);
+              }
+            },
+          },
+          el(
+            'span',
+            { className: 'exec-step-left' },
+            chev,
+            dotClass ? el('span', { className: dotClass }) : null,
+            createIcon(iconName, 12),
+            el('span', { className: 'exec-step-name', text: titleText })
+          ),
+          el('span', { className: 'muted-sm', text: metaText })
+        );
+        entriesListEl.appendChild(el('div', { className: 'exec-step-item' }, rowBtn, bodyContainer));
+      };
+
+      for (const entry of item.entries || []) {
+        const s = entry.step || {};
+        if (entry.kind === 'thinking') {
+          const sIdx = s.stepIndex ?? 0;
+          const hasZh = Boolean(s.thinkingZh && String(s.thinkingZh).trim());
+          const hasRaw = Boolean(s.thinking && String(s.thinking).trim());
+          const rawIsChinese = !hasZh && hasRaw && isLikelyChinese(s.thinking);
+          const reqKey = `${cid}:${sIdx}`;
+          const retryingRow = uiState.retryingThinkingKeys.has(`t-${sIdx}`);
+          const translateRequested = Boolean(
+            uiState.requestedTranslateKeys.has(reqKey) || s.thinkingTranslating === true || retryingRow
+          );
+          const seenAt = uiState.thinkingFirstSeenAt.get(reqKey);
+          const timedOutRow = Boolean(translateRequested && seenAt && Date.now() - seenAt >= 15_000);
+          const translateFailedRow = Boolean(
+            !hasZh && !rawIsChinese && !retryingRow && !translateRequested && s.thinkingTranslateError
+          ) || Boolean(!hasZh && !rawIsChinese && !retryingRow && timedOutRow);
+          const previewRaw = (hasZh ? s.thinkingZh : s.thinking || '').replace(/\s+/g, ' ').trim();
+          const short = previewRaw.slice(0, 36);
+          const titleText =
+            hasZh || rawIsChinese
+              ? short
+                ? `思考过程 · ${short}${previewRaw.length > 36 ? '…' : ''}`
+                : '思考过程'
+              : '思考过程';
+          const metaText = hasZh
+            ? '中文译文'
+            : rawIsChinese
+            ? '思考'
+            : translateRequested
+            ? '翻译中…'
+            : translateFailedRow
+            ? '译文暂缺'
+            : '展开翻译';
+
+          appendExpandableRow({
+            eKey: entry.key,
+            iconName: 'info',
+            dotClass: '',
+            titleText,
+            metaText,
+            onToggle: (nowOpen) => {
+              if (nowOpen && !hasZh && !rawIsChinese && hasRaw) {
+                requestLazyThinkingTranslation(cid, s, { force: Boolean(s.thinkingTranslateError) });
+              }
+            },
+            buildBody: (openNow) => {
+              let showRaw = uiState.showOriginalThinking.has(entry.key);
+              const bodyDiv = el('div', {
+                className:
+                  hasZh || rawIsChinese || (showRaw && hasRaw)
+                    ? 'spine-thinking-body'
+                    : 'spine-thinking-placeholder',
+                text: hasZh
+                  ? showRaw && hasRaw
+                    ? s.thinking
+                    : s.thinkingZh
+                  : rawIsChinese
+                  ? s.thinking
+                  : showRaw && hasRaw
+                  ? s.thinking
+                  : translateFailedRow
+                  ? '思考过程译文暂缺，可点击「重试翻译」或「看原文」。'
+                  : translateRequested
+                  ? '正在将英文思考过程按需翻译为简体中文…'
+                  : '展开后将按需翻译为简体中文…',
+              });
+              const box = el(
+                'div',
+                {
+                  className: 'process-fold-subbox',
+                  style: openNow ? {} : { display: 'none' },
+                },
+                bodyDiv
+              );
+              const actionNodes = [];
+              if (hasZh && hasRaw) {
+                const langSwitch = el('button', {
+                  type: 'button',
+                  className: 'spine-lang-btn',
+                  text: showRaw ? '中文' : '原文',
+                  onClick: (ev) => {
+                    ev.stopPropagation();
+                    if (uiState.showOriginalThinking.has(entry.key)) {
+                      uiState.showOriginalThinking.delete(entry.key);
+                      showRaw = false;
+                    } else {
+                      uiState.showOriginalThinking.add(entry.key);
+                      showRaw = true;
+                    }
+                    langSwitch.textContent = showRaw ? '中文' : '原文';
+                    bodyDiv.textContent = showRaw ? s.thinking : s.thinkingZh || s.thinking || '';
+                  },
+                });
+                actionNodes.push(langSwitch);
+              } else if (!hasZh && !rawIsChinese && hasRaw) {
+                const rawBtn = el('button', {
+                  type: 'button',
+                  className: 'spine-lang-btn',
+                  text: showRaw ? '译文态' : '看原文',
+                  onClick: (ev) => {
+                    ev.stopPropagation();
+                    if (uiState.showOriginalThinking.has(entry.key)) {
+                      uiState.showOriginalThinking.delete(entry.key);
+                      showRaw = false;
+                    } else {
+                      uiState.showOriginalThinking.add(entry.key);
+                      showRaw = true;
+                    }
+                    rawBtn.textContent = showRaw ? '译文态' : '看原文';
+                    bodyDiv.className = showRaw ? 'spine-thinking-body' : 'spine-thinking-placeholder';
+                    bodyDiv.textContent = showRaw
+                      ? s.thinking
+                      : translateFailedRow
+                      ? '思考过程译文暂缺，可点击「重试翻译」或「看原文」。'
+                      : translateRequested
+                      ? '正在将英文思考过程按需翻译为简体中文…'
+                      : '展开后将按需翻译为简体中文…';
+                  },
+                });
+                actionNodes.push(rawBtn);
+                if (translateFailedRow || retryingRow) {
+                  actionNodes.push(
+                    el('button', {
+                      type: 'button',
+                      className: 'spine-retry-btn',
+                      disabled: retryingRow,
+                      text: retryingRow ? '翻译中…' : '重试翻译',
+                      onClick: (ev) => {
+                        ev.stopPropagation();
+                        requestLazyThinkingTranslation(cid, s, { force: true });
+                      },
+                    })
+                  );
+                }
+              }
+              if (actionNodes.length > 0) {
+                box.appendChild(el('div', { className: 'process-fold-actions' }, ...actionNodes));
+              }
+              return box;
+            },
+          });
+        } else if (entry.kind === 'exec-group') {
+          const ops = Array.isArray(entry.ops) ? entry.ops : [];
+          const onlyTools = ops.length > 0 && ops.every((op) => op.kind === 'tool');
+          const toolNames = Array.from(
+            new Set(
+              ops
+                .map((op) => (op.tool ? op.tool.name || op.tool.tool || '' : ''))
+                .filter(Boolean)
+            )
+          ).slice(0, 3);
+          const label = onlyTools
+            ? `调用了 ${entry.count || ops.length} 个工具${toolNames.length ? ` · ${toolNames.join(', ')}` : ''}`
+            : `已执行 ${entry.count || ops.length} 步操作`;
+          appendExpandableRow({
+            eKey: entry.key,
+            iconName: 'terminal',
+            dotClass: entry.hasError ? 'status-dot is-danger' : 'status-dot is-live',
+            titleText: label,
+            metaText: entry.hasError ? '含异常' : '全部完成',
+            buildBody: (openNow) => {
+              const box = el('div', {
+                className: 'process-fold-subbox',
+                style: openNow ? {} : { display: 'none' },
+              });
+              for (const op of ops) {
+                const st = op.step || {};
+                if (op.kind === 'tool') {
+                  const tc = op.tool || {};
+                  const code = tc.exitCode ?? st.exitCode;
+                  const tName = tc.summary || tc.name || tc.tool || '工具调用';
+                  box.appendChild(
+                    el(
+                      'div',
+                      { className: 'exec-step-item' },
+                      el(
+                        'div',
+                        { className: 'exec-step-head' },
+                        el(
+                          'span',
+                          { className: 'exec-step-left' },
+                          el('span', { className: makeToolDot(code, tc.status) }),
+                          el('span', { className: 'exec-step-name', text: tName })
+                        ),
+                        el('span', { className: 'muted-sm', text: typeof code === 'number' ? `exit ${code}` : '完成' })
+                      ),
+                      el('pre', { className: 'exec-step-output', text: formatToolPayload(tc) })
+                    )
+                  );
+                } else {
+                  const rawText = String(st.content || '').trim();
+                  box.appendChild(
+                    el(
+                      'div',
+                      { className: 'exec-step-item' },
+                      el(
+                        'div',
+                        { className: 'exec-step-head' },
+                        el(
+                          'span',
+                          { className: 'exec-step-left' },
+                          el('span', { className: makeToolDot(st.exitCode, st.status) }),
+                          el('span', {
+                            className: 'exec-step-name',
+                            text: rawText.replace(/\s+/g, ' ').slice(0, 48) || '执行输出',
+                          })
+                        ),
+                        el('span', {
+                          className: 'muted-sm',
+                          text: typeof st.exitCode === 'number' ? `exit ${st.exitCode}` : '完成',
+                        })
+                      ),
+                      el('pre', { className: 'exec-step-output', text: rawText || '无详细输出' })
+                    )
+                  );
+                }
+              }
+              return box;
+            },
+          });
+        } else if (entry.kind === 'tool') {
+          const tc = entry.tool || {};
+          const exitCode = tc.exitCode ?? s.exitCode;
+          const label = tc.summary || tc.name || tc.tool || '工具调用';
+          appendExpandableRow({
+            eKey: entry.key,
+            iconName: 'terminal',
+            dotClass: makeToolDot(exitCode, tc.status),
+            titleText: label,
+            metaText: typeof exitCode === 'number' ? `exit ${exitCode}` : '展开内容',
+            buildBody: (openNow) =>
+              el(
+                'div',
+                { className: 'process-fold-subbox', style: openNow ? {} : { display: 'none' } },
+                el('pre', { className: 'exec-step-output', text: formatToolPayload(tc) })
+              ),
+          });
+        } else if (entry.kind === 'exec') {
+          const rawText = String(s.content || '').trim();
+          const preview = rawText.replace(/\s+/g, ' ').slice(0, 48);
+          appendExpandableRow({
+            eKey: entry.key,
+            iconName: 'terminal',
+            dotClass: makeToolDot(s.exitCode, s.status),
+            titleText: preview || '执行输出',
+            metaText: typeof s.exitCode === 'number' ? `exit ${s.exitCode}` : '展开内容',
+            buildBody: (openNow) =>
+              el(
+                'div',
+                { className: 'process-fold-subbox', style: openNow ? {} : { display: 'none' } },
+                el('pre', { className: 'exec-step-output', text: rawText || '无详细输出' })
+              ),
+          });
+        } else {
+          const rawText = String(s.content || '').trim();
+          const preview = rawText.replace(/\s+/g, ' ').slice(0, 48);
+          const prefix = entry.kind === 'system' ? '系统 · ' : '过程 · ';
+          appendExpandableRow({
+            eKey: entry.key,
+            iconName: entry.kind === 'system' ? 'info' : 'chat',
+            dotClass: '',
+            titleText: `${prefix}${preview}${rawText.length > 48 ? '…' : ''}`,
+            metaText: '详情',
+            buildBody: (openNow) =>
+              el(
+                'div',
+                { className: 'process-fold-subbox', style: openNow ? {} : { display: 'none' } },
+                el('pre', { className: 'exec-step-output', text: rawText })
+              ),
+          });
+        }
+      }
+
+      const chevWrap = el('span', { className: 'row-gap' }, createIcon(isFoldOpen ? 'chevronDown' : 'chevronRight', 13));
+      const foldBtn = el(
+        'button',
+        {
+          type: 'button',
+          className: 'spine-toggle-btn',
+          onClick: () => {
+            const nowOpen = !uiState.openProcessFolds.has(fKey);
+            if (nowOpen) uiState.openProcessFolds.add(fKey);
+            else uiState.openProcessFolds.delete(fKey);
+            entriesListEl.style.display = nowOpen ? 'flex' : 'none';
+            clear(chevWrap);
+            chevWrap.appendChild(createIcon(nowOpen ? 'chevronDown' : 'chevronRight', 13));
+          },
+        },
+        chevWrap,
+        el('span', { className: dotCls }),
+        el('span', { className: 'spine-label', text: foldLabel })
+      );
+
+      return el('div', { className: 'msg-assistant' }, el('div', { className: 'spine-block process-fold' }, foldBtn, entriesListEl));
+    }
+
     // Assistant prose + optional thinking + optional inline toolCalls
     const step = item.step;
     const idx = step.stepIndex ?? 0;
@@ -2803,18 +3234,22 @@ export function createChatView({ store, actions }) {
     // Thinking disclosure on 1.5px Execution Spine — auto-open latest, Chinese-first with translation state
     const hasZh = Boolean(step.thinkingZh && String(step.thinkingZh).trim());
     const hasRaw = Boolean(step.thinking && String(step.thinking).trim());
-    if (hasZh || hasRaw) {
+    if (!item.hideProcessDetails && (hasZh || hasRaw)) {
       const thinkKey = `t-${idx}`;
       const rawIsChinese = !hasZh && hasRaw && isLikelyChinese(step.thinking);
       const isOpen = uiState.openThinking.has(thinkKey);
       const showRaw = uiState.showOriginalThinking.has(thinkKey);
       const retrying = Boolean(item.retryingTranslate);
+      const translateRequested = Boolean(
+        item.translateRequested || uiState.requestedTranslateKeys.has(`${cid}:${idx}`) || step.thinkingTranslating === true || retrying
+      );
       const translateFailed = Boolean(
         !hasZh &&
           !rawIsChinese &&
           !retrying &&
-          (step.thinkingTranslateError || step.thinkingTranslating === false || item.translateTimedOut)
-      );
+          !translateRequested &&
+          Boolean(step.thinkingTranslateError)
+      ) || Boolean(!hasZh && !rawIsChinese && !retrying && translateRequested && item.translateTimedOut);
 
       const getHeadTitle = (openNow, rawNow) => {
         if (hasZh) {
@@ -2830,7 +3265,8 @@ export function createChatView({ store, actions }) {
           return short ? `思考过程 · ${short}${preview.length > 28 ? '…' : ''}` : '思考过程';
         }
         if (translateFailed) return '思考过程 · 译文暂缺';
-        return '思考过程 · 正在翻译为中文…';
+        if (translateRequested) return '思考过程 · 正在翻译为中文…';
+        return '思考过程 · 点击展开翻译';
       };
 
       const bodyEl = el('div', { style: isOpen ? {} : { display: 'none' } });
@@ -2847,9 +3283,12 @@ export function createChatView({ store, actions }) {
         } else if (translateFailed) {
           bodyEl.className = 'spine-thinking-placeholder';
           bodyEl.textContent = '思考过程译文暂缺，可点击「重试翻译」或「看原文」。';
+        } else if (translateRequested) {
+          bodyEl.className = 'spine-thinking-placeholder';
+          bodyEl.textContent = '正在将英文思考过程按需翻译为简体中文…';
         } else {
           bodyEl.className = 'spine-thinking-placeholder';
-          bodyEl.textContent = '正在将英文思考过程实时翻译为简体中文…';
+          bodyEl.textContent = '展开后将按需翻译为简体中文…';
         }
       };
       syncBodyContent(showRaw);
@@ -2914,23 +3353,7 @@ export function createChatView({ store, actions }) {
             text: retrying ? '翻译中…' : '重试翻译',
             onClick: async (ev) => {
               ev.stopPropagation();
-              if (uiState.retryingThinkingKeys.has(thinkKey)) return;
-              uiState.retryingThinkingKeys.add(thinkKey);
-              uiState.openThinking.add(thinkKey);
-              uiState.closedThinking.delete(thinkKey);
-              uiState.thinkingFirstSeenAt.set(`${cid}:${idx}`, Date.now());
-              uiState.renderVersion += 1;
-              render(store.getState());
-              try {
-                await api.translateThinking(cid, { stepIndexes: [idx], force: true });
-                await actions.reloadActiveConversation(true);
-              } catch (err) {
-                showToast(err?.message || '重试翻译失败', { type: 'error' });
-              } finally {
-                uiState.retryingThinkingKeys.delete(thinkKey);
-                uiState.renderVersion += 1;
-                render(store.getState());
-              }
+              await requestLazyThinkingTranslation(cid, step, { force: true });
             },
           });
           headActions.appendChild(retryBtn);
@@ -2947,6 +3370,9 @@ export function createChatView({ store, actions }) {
             if (nowOpen) {
               uiState.openThinking.add(thinkKey);
               uiState.closedThinking.delete(thinkKey);
+              if (!hasZh && !rawIsChinese && hasRaw) {
+                requestLazyThinkingTranslation(cid, step);
+              }
             } else {
               uiState.openThinking.delete(thinkKey);
               uiState.closedThinking.add(thinkKey);
@@ -2974,7 +3400,7 @@ export function createChatView({ store, actions }) {
     }
 
     // Inline tool calls on Execution Spine
-    if (Array.isArray(step.toolCalls) && step.toolCalls.length > 0) {
+    if (!item.hideProcessDetails && Array.isArray(step.toolCalls) && step.toolCalls.length > 0) {
       const inlineKey = `inline-tools-${idx}`;
       const isOpen = uiState.openExecGroups.has(inlineKey);
       const listEl = el('div', { className: 'exec-steps-list', style: isOpen ? {} : { display: 'none' } });
@@ -3266,6 +3692,7 @@ export function createChatView({ store, actions }) {
       uiState.closedThinking.clear();
       uiState.showOriginalThinking.clear();
       uiState.retryingThinkingKeys.clear();
+      uiState.openProcessFolds.clear();
       uiState.lastHeaderSig = '';
       uiState.lastSubbarSig = '';
       uiState.lastWarroomSig = '';
@@ -3484,7 +3911,11 @@ export function createChatView({ store, actions }) {
         shownCount: steps.length,
       });
     }
-    desiredItems.push(...groupTimelineItems(steps));
+    desiredItems.push(
+      ...groupTimelineItems(steps, {
+        foldBeforeStepIndex: detail?.foldBeforeStepIndex ?? null,
+      })
+    );
     for (const pending of remainingPending) {
       desiredItems.push({ kind: 'pending', key: `pending-${pending.localId}`, pending });
     }
@@ -3492,11 +3923,30 @@ export function createChatView({ store, actions }) {
       desiredItems.push({ kind: 'running', key: '__running__', cancelling: isCancelling });
     }
 
-    // Identify last assistant step with thinking for forced-visible auto-expand
+    // Identify last assistant step with thinking for forced-visible auto-expand (lazy translate only when open)
     let lastThinkingItem = null;
     const nowMs = Date.now();
     for (const it of desiredItems) {
-      if (it.kind !== 'assistant') continue;
+      if (it.kind === 'process-fold') {
+        const parts = [];
+        for (const e of it.entries || []) {
+          if (e.kind !== 'thinking') continue;
+          const s = e.step || {};
+          const idx = s.stepIndex ?? 0;
+          const seenKey = `${conv.id}:${idx}`;
+          if (s.thinkingZh || s.thinkingTranslateError) {
+            uiState.requestedTranslateKeys.delete(seenKey);
+          }
+          const req = uiState.requestedTranslateKeys.has(seenKey);
+          const ret = uiState.retryingThinkingKeys.has(`t-${idx}`);
+          const seenAt = uiState.thinkingFirstSeenAt.get(seenKey);
+          const tout = Boolean(req && seenAt && nowMs - seenAt >= 12_000);
+          parts.push(`${idx}:${req ? 1 : 0}:${ret ? 1 : 0}:${tout ? 1 : 0}`);
+        }
+        it.foldTranslateSig = parts.join(';');
+        continue;
+      }
+      if (it.kind !== 'assistant' || it.hideProcessDetails) continue;
       const stp = it.step;
       const hasThink = Boolean(
         (stp.thinkingZh && String(stp.thinkingZh).trim()) ||
@@ -3506,20 +3956,15 @@ export function createChatView({ store, actions }) {
         lastThinkingItem = it;
         const idx = stp.stepIndex ?? 0;
         const tKey = `t-${idx}`;
+        const seenKey = `${conv.id}:${idx}`;
+        if (stp.thinkingZh || stp.thinkingTranslateError) {
+          uiState.requestedTranslateKeys.delete(seenKey);
+        }
         it.retryingTranslate = uiState.retryingThinkingKeys.has(tKey);
-        if (!stp.thinkingZh && stp.thinking && !isLikelyChinese(stp.thinking)) {
-          const seenKey = `${conv.id}:${idx}`;
-          if (!uiState.thinkingFirstSeenAt.has(seenKey)) {
-            uiState.thinkingFirstSeenAt.set(seenKey, nowMs);
-            if (stp.thinkingTranslating === undefined && !stp.thinkingTranslateError) {
-              setTimeout(() => {
-                if (store.getState().activeConversationId === conv.id) {
-                  uiState.renderVersion += 1;
-                  render(store.getState());
-                }
-              }, 12_500);
-            }
-          }
+        it.translateRequested = Boolean(
+          uiState.requestedTranslateKeys.has(seenKey) || stp.thinkingTranslating === true || it.retryingTranslate
+        );
+        if (!stp.thinkingZh && stp.thinking && !isLikelyChinese(stp.thinking) && uiState.requestedTranslateKeys.has(seenKey)) {
           const seenAt = uiState.thinkingFirstSeenAt.get(seenKey) || nowMs;
           it.translateTimedOut = nowMs - seenAt >= 12_000;
         }
@@ -3527,9 +3972,22 @@ export function createChatView({ store, actions }) {
     }
     if (lastThinkingItem) {
       lastThinkingItem.isLastThinking = true;
-      const lastThinkKey = `t-${lastThinkingItem.step.stepIndex ?? 0}`;
+      const lastStep = lastThinkingItem.step;
+      const lastIdx = lastStep.stepIndex ?? 0;
+      const lastThinkKey = `t-${lastIdx}`;
       if (!uiState.closedThinking.has(lastThinkKey)) {
         uiState.openThinking.add(lastThinkKey);
+        const lastReqKey = `${conv.id}:${lastIdx}`;
+        if (
+          !lastStep.thinkingZh &&
+          lastStep.thinking &&
+          !isLikelyChinese(lastStep.thinking) &&
+          !lastStep.thinkingTranslating &&
+          !lastStep.thinkingTranslateError &&
+          !uiState.requestedTranslateKeys.has(lastReqKey)
+        ) {
+          queueMicrotask(() => requestLazyThinkingTranslation(conv.id, lastStep));
+        }
       }
     }
 

@@ -99,7 +99,8 @@ test('PWA manifest, service worker, index.html, and PNG/SVG icons exist and are 
   assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 2);
 
   const swCode = fs.readFileSync(swPath, 'utf8');
-  assert.ok(swCode.includes('agy-nexus-shell-v9'), 'sw.js must use cache version agy-nexus-shell-v9');
+  assert.ok(swCode.includes('agy-nexus-shell-v17'), 'sw.js must use cache version agy-nexus-shell-v17');
+  assert.ok(swCode.includes("cache: 'reload'"), 'sw.js must bypass browser HTTP disk cache during install');
   assert.ok(swCode.includes("'/api/'"), 'sw.js must bypass /api/ routes');
   assert.ok(swCode.includes("'/ws/'"), 'sw.js must bypass /ws/ routes');
   assert.ok(swCode.includes('SHELL_ASSET_SET.has(url.pathname)'), 'sw.js must strictly whitelist SHELL_ASSETS');
@@ -155,7 +156,7 @@ test('frontend visual craft, security hygiene, and native bridge contracts hold 
 
   const loginCode = fs.readFileSync(path.join(publicJsDir, 'views', 'login.mjs'), 'utf8');
   assert.equal(loginCode.includes("value: 'admin'"), false, 'login.mjs must not prefill username');
-  assert.equal(/id:\s*'login-user'[\s\S]{0,160}value:/.test(loginCode), false, 'login.mjs must not hardcode prefilled username value');
+  assert.equal(loginCode.includes("placeholder: 'admin'"), false, 'login.mjs must not hardcode default user placeholder');
 
   const monitorCode = fs.readFileSync(path.join(publicJsDir, 'views', 'monitor.mjs'), 'utf8');
   assert.ok(monitorCode.includes("draggable: 'false'"), 'monitor.mjs must disable HTML5 image dragging');
@@ -167,7 +168,17 @@ test('frontend visual craft, security hygiene, and native bridge contracts hold 
   assert.ok(monitorCode.includes('monitorScreenId'), 'monitor.mjs must support multi-monitor screen switching');
   assert.ok(monitorCode.includes('pip-capture-btn'), 'monitor.mjs must provide PiP capture-to-AI button');
   assert.ok(monitorCode.includes('subscribeDesktopFrame'), 'monitor.mjs must subscribe to decoupled desktop frame bus');
+  assert.ok(monitorCode.includes("decoding: 'async'"), 'monitor.mjs must decode frame JPEGs asynchronously');
+  assert.ok(monitorCode.includes('pipLockBtn'), 'monitor.mjs must allow locking/unlocking and controlling desktop directly inside PiP');
+  assert.ok(monitorCode.includes('ackDesktopFrame'), 'monitor.mjs must send end-to-end desktop.ack after rendering frames');
+  assert.ok(monitorCode.includes('frame.patch'), 'monitor.mjs must composite dirty-rect patch frames onto canvas');
+  assert.ok(monitorCode.includes('RTCPeerConnection'), 'monitor.mjs must support WebRTC P2P direct streaming');
+  assert.ok(monitorCode.includes('P2P 直连'), 'monitor.mjs must indicate active P2P connection state');
+  assert.ok(monitorCode.includes('VideoDecoder'), 'monitor.mjs must support WebCodecs hardware VP8/VP9 VideoDecoder');
+  assert.ok(monitorCode.includes('EncodedVideoChunk'), 'monitor.mjs must decode EncodedVideoChunk frames');
+  assert.ok(monitorCode.includes('vp09.01.10.08'), 'monitor.mjs must support VP9 Profile 1 YUV444 full-chroma screen decoding');
   assert.equal(monitorCode.includes('desktopFrame'), false, 'monitor.mjs must not read/write global desktopFrame store state');
+  assert.match(monitorCode, /FPS_OPTIONS\s*=\s*\[\s*3\s*,\s*30\s*,\s*60\s*\]/, 'monitor.mjs must expose [3, 30, 60] FPS options without 1fps/2fps');
 
   const chatCode = fs.readFileSync(path.join(publicJsDir, 'views', 'chat.mjs'), 'utf8');
   assert.ok(chatCode.includes('window.__agyVoiceResult'), 'chat.mjs must expose native voice result hook');
@@ -182,7 +193,11 @@ test('frontend visual craft, security hygiene, and native bridge contracts hold 
   assert.ok(chatCode.includes('stopCurrentConversation'), 'chat.mjs must support stopping active generation');
   assert.ok(chatCode.includes('loadOlderMessages'), 'chat.mjs must support paginated older message loading');
   assert.ok(chatCode.includes('translateThinking'), 'chat.mjs must support retrying thinking translation');
+  assert.ok(chatCode.includes('requestLazyThinkingTranslation'), 'chat.mjs must translate thinking lazily only when expanded');
   assert.ok(chatCode.includes('polishVoice'), 'chat.mjs must integrate AI voice polish');
+  assert.ok(chatCode.includes('process-fold'), 'chat.mjs must render 3-level process-fold for older loaded steps');
+  assert.ok(chatCode.includes('hideProcessDetails'), 'chat.mjs must honor hideProcessDetails on folded older prose replies');
+  assert.ok(chatCode.includes('extractClipboardFiles'), 'chat.mjs must support direct paste of clipboard images/files into input box');
   assert.equal(chatCode.includes("'image/svg+xml'"), false, 'chat.mjs must never preview SVG via raster img');
 
   const filesCode = fs.readFileSync(path.join(publicJsDir, 'views', 'files.mjs'), 'utf8');
@@ -209,8 +224,16 @@ test('frontend visual craft, security hygiene, and native bridge contracts hold 
   assert.ok(appCode.includes('consumePendingConversationId'), 'app.mjs must consume pending notification conversationId');
   assert.ok(appCode.includes('setAuthState'), 'app.mjs must sync auth state to AgyNative');
   assert.equal(appCode.includes('desktopFrame:'), false, 'app.mjs must not store desktopFrame in global reactive store');
+  assert.match(appCode, /monitorFps:\s*3\b/, 'app.mjs default monitorFps must be 3 (matching [3, 30, 60])');
+  assert.ok(appCode.includes('foldBeforeStepIndex'), 'app.mjs must track foldBeforeStepIndex when loading older messages');
+  assert.ok(appCode.includes('controllerchange'), 'app.mjs must refresh when an updated service worker takes control');
+
+  const staticCode = fs.readFileSync(path.join(__dirname, '..', 'src', 'static.mjs'), 'utf8');
+  assert.equal(staticCode.includes('max-age=300'), false, 'static.mjs must not serve stale 300s Cache-Control on app JS/CSS');
+  assert.ok(staticCode.includes('media-src'), 'static.mjs CSP must explicitly permit media-src for WebRTC video elements');
 
   const componentsCss = fs.readFileSync(path.join(publicDir, 'css', 'components.css'), 'utf8');
+  assert.match(componentsCss, /\.pip-stage\s+img\s*\{[^}]*object-fit:\s*contain/, 'components.css .pip-stage img must use object-fit: contain for accurate PiP click coords');
   assert.ok(componentsCss.includes('.conv-row.is-active::before'), 'Active conversation row must render terracotta bookmark bar');
   assert.ok(componentsCss.includes('content-visibility: auto'), 'components.css must enable content-visibility: auto for list & timeline');
   assert.ok(componentsCss.includes('.voice-circle-btn.is-recording'), 'components.css must style Figure-3 red recording voice-circle-btn');

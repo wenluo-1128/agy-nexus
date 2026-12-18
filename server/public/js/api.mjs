@@ -137,6 +137,8 @@ export const api = {
   desktopSnapshot: ({ maxWidth = 1600, quality = 86, screenId = '' } = {}) =>
     request(`/api/desktop/snapshot${toQuery({ maxWidth, quality, ...(screenId ? { screenId } : {}) })}`),
   desktopControl: (payload) => request('/api/desktop/control', { method: 'POST', body: payload }),
+  desktopWebrtcOffer: (payload) => request('/api/desktop/webrtc', { method: 'POST', body: { action: 'offer', ...payload } }),
+  desktopWebrtcClose: () => request('/api/desktop/webrtc', { method: 'POST', body: { action: 'close' } }),
 };
 
 export function fileToBase64(file) {
@@ -166,7 +168,15 @@ export class NexusSocket {
     this.pongTimer = null;
     this.lastMessageAt = Date.now();
     this.watchedConversationId = null;
-    this.desktopSub = { enabled: false, fps: 1.5, quality: 55, maxWidth: 960, screenId: '0' };
+    this.desktopSub = {
+      enabled: false,
+      fps: 1.5,
+      quality: 55,
+      maxWidth: 960,
+      screenId: '0',
+      preferVp8: false,
+      videoCodec: '',
+    };
   }
 
   connect() {
@@ -347,13 +357,17 @@ export class NexusSocket {
       quality: Number(config?.quality) || 55,
       maxWidth: Number(config?.maxWidth) || 960,
       screenId: String(config?.screenId || '0'),
+      preferVp8: Boolean(config?.preferVp8),
+      videoCodec: typeof config?.videoCodec === 'string' ? config.videoCodec : '',
     };
     const same =
       this.desktopSub.enabled === next.enabled &&
       this.desktopSub.fps === next.fps &&
       this.desktopSub.quality === next.quality &&
       this.desktopSub.maxWidth === next.maxWidth &&
-      this.desktopSub.screenId === next.screenId;
+      this.desktopSub.screenId === next.screenId &&
+      this.desktopSub.preferVp8 === next.preferVp8 &&
+      this.desktopSub.videoCodec === next.videoCodec;
     if (same) return;
     this.desktopSub = next;
     this.send({ type: 'desktop.subscribe', ...next });
@@ -361,5 +375,14 @@ export class NexusSocket {
 
   sendDesktopInput(payload) {
     return this.send({ type: 'desktop.input', ...payload });
+  }
+
+  ackDesktopFrame(seq) {
+    if (!Number.isFinite(Number(seq)) || Number(seq) <= 0) return false;
+    return this.send({ type: 'desktop.ack', seq: Math.floor(Number(seq)) });
+  }
+
+  requestDesktopKeyframe() {
+    return this.send({ type: 'desktop.keyframe' });
   }
 }

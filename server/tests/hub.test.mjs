@@ -36,14 +36,14 @@ test('RelayHub routes RPC calls to connected bridge and resolves responses', asy
   bridgeWs.receive({
     type: 'bridge.hello',
     bridgeId: 'win-1',
-    hostname: 'DEMO-PC',
+    hostname: 'DEV-PC',
     platform: 'win32',
     lsConnected: true,
     capabilities: ['conversations', 'desktop_view'],
   });
 
   assert.equal(hub.isBridgeOnline(), true);
-  assert.equal(hub.getBridgeInfo().hostname, 'DEMO-PC');
+  assert.equal(hub.getBridgeInfo().hostname, 'DEV-PC');
 
   const rpcPromise = hub.callBridge('projects.list', { limit: 10 });
   const reqMsg = bridgeWs.sent.find((m) => m.type === 'rpc.req');
@@ -54,11 +54,11 @@ test('RelayHub routes RPC calls to connected bridge and resolves responses', asy
     type: 'rpc.res',
     id: reqMsg.id,
     ok: true,
-    result: { projects: [{ id: 'p1', name: 'admin' }] },
+    result: { projects: [{ id: 'p1', name: 'demo' }] },
   });
 
   const res = await rpcPromise;
-  assert.deepEqual(res, { projects: [{ id: 'p1', name: 'admin' }] });
+  assert.deepEqual(res, { projects: [{ id: 'p1', name: 'demo' }] });
 });
 
 test('RelayHub broadcasts bridge events and manages on-demand desktop stream subscription', async () => {
@@ -67,7 +67,7 @@ test('RelayHub broadcasts bridge events and manages on-demand desktop stream sub
 
   const bridgeWs = new FakeSocket();
   hub.attachBridge(bridgeWs);
-  bridgeWs.receive({ type: 'bridge.hello', hostname: 'DEMO-PC', lsConnected: true });
+  bridgeWs.receive({ type: 'bridge.hello', hostname: 'DEV-PC', lsConnected: true });
 
   const client1 = new FakeSocket();
   const client2 = new FakeSocket();
@@ -567,5 +567,106 @@ test('RelayHub permits 2560p q95 desktop.subscribe streams and defaults to 1600p
   assert.ok(cmd);
   assert.equal(cmd.params.maxWidth, 2560);
   assert.equal(cmd.params.quality, 95);
+  hub.closeAll();
+});
+
+test('RelayHub permits 30/60fps desktop.subscribe streams (clamped at 60) and drops desktop.frame on slow client backpressure', async () => {
+  const { RelayHub } = await loadHub();
+  const hub = new RelayHub({ nowFn: () => 60_000_000 });
+
+  const bridgeWs = new FakeSocket();
+  hub.attachBridge(bridgeWs);
+  bridgeWs.receive({ type: 'bridge.hello', hostname: 'WIN', lsConnected: true });
+
+  const fastClient = new FakeSocket();
+  const slowClient = new FakeSocket();
+  fastClient.bufferedAmount = 0;
+  slowClient.bufferedAmount = 5 * 1024 * 1024;
+  hub.attachClient(fastClient, { jti: 'j-fast', exp: 99_999_999, epoch: 1 });
+  hub.attachClient(slowClient, { jti: 'j-slow', exp: 99_999_999, epoch: 1 });
+
+  fastClient.receive({ type: 'desktop.subscribe', enabled: true, fps: 30, quality: 84, maxWidth: 1600 });
+  let cmd = bridgeWs.sent.filter((m) => m.method === 'desktop.stream').pop();
+  assert.equal(cmd.params.fps, 30);
+
+  slowClient.receive({ type: 'desktop.subscribe', enabled: true, fps: 120, quality: 84, maxWidth: 1600 });
+  cmd = bridgeWs.sent.filter((m) => m.method === 'desktop.stream').pop();
+  assert.equal(cmd.params.fps, 60);
+
+  bridgeWs.receive({ type: 'event', event: 'desktop.frame', data: { jpegBase64: 'xyz', ts: 42 } });
+  assert.equal(fastClient.sent.some((m) => m.event === 'desktop.frame'), true);
+  assert.equal(slowClient.sent.some((m) => m.event === 'desktop.frame'), false);
+
+  // Client desktop.ack forwards directly to bridgeWs for end-to-end congestion window control
+  fastClient.receive({ type: 'desktop.ack', seq: 17 });
+  const ackMsg = bridgeWs.sent.find((m) => m.type === 'desktop.ack');
+  assert.ok(ackMsg, 'RelayHub must forward desktop.ack to bridgeWs');
+  assert.equal(ackMsg.seq, 17);
+
+  // Client desktop.keyframe triggers desktop.stream with forceKeyframe: true
+  fastClient.receive({ type: 'desktop.keyframe' });
+  const kfCmd = bridgeWs.sent.filter((m) => m.method === 'desktop.stream').pop();
+  assert.equal(kfCmd.params.forceKeyframe, true);
+
+  hub.closeAll();
+});
+
+test('RelayHub immediately pushes desktop.stream and watch.set when bridge connects AFTER client subscribed', async () => {
+  const { RelayHub } = await loadHub();
+  const hub = new RelayHub({ nowFn: () => 70_000_000 });
+
+  // Client connects and subscribes to monitor & watch BEFORE bridgeWs attaches!
+  const clientWs = new FakeSocket();
+  hub.attachClient(clientWs, { jti: 'j-early', exp: 99_999_999, epoch: 1 });
+  clientWs.receive({ type: 'watch.conversation', conversationId: 'conv-early' });
+  clientWs.receive({ type: 'desktop.subscribe', enabled: true, fps: 60, quality: 88, maxWidth: 1920, screenId: '0' });
+
+  // 1 second later, Bridge connects and sends bridge.hello
+  const bridgeWs = new FakeSocket();
+  hub.attachBridge(bridgeWs);
+  bridgeWs.receive({ type: 'bridge.hello', hostname: 'WIN', lsConnected: true });
+
+  const watchCmd = bridgeWs.sent.find((m) => m.method === 'watch.set');
+  assert.ok(watchCmd, 'Bridge must receive watch.set on late bridge.hello');
+  assert.deepEqual(watchCmd.params.conversationIds, ['conv-early']);
+
+  const streamCmd = bridgeWs.sent.find((m) => m.method === 'desktop.stream');
+  assert.ok(streamCmd, 'Bridge must receive desktop.stream on late bridge.hello');
+  assert.equal(streamCmd.params.enabled, true);
+  assert.equal(streamCmd.params.fps, 60);
+  assert.equal(streamCmd.params.maxWidth, 1920);
+  assert.equal(streamCmd.params.forceKeyframe, true);
+
+  // Client subscribing with preferVp8: true propagates preferVp8 to bridge desktop.stream
+  bridgeWs.sent.length = 0;
+  clientWs.receive({
+    type: 'desktop.subscribe',
+    enabled: true,
+    fps: 30,
+    quality: 84,
+    maxWidth: 1600,
+    screenId: '0',
+    preferVp8: true,
+  });
+  const vp8Cmd = bridgeWs.sent.find((m) => m.method === 'desktop.stream');
+  assert.ok(vp8Cmd, 'Bridge must receive updated desktop.stream when preferVp8 changes');
+  assert.equal(vp8Cmd.params.preferVp8, true);
+
+  // Client subscribing with videoCodec: 'vp9_444' propagates full-chroma codec tier to bridge
+  bridgeWs.sent.length = 0;
+  clientWs.receive({
+    type: 'desktop.subscribe',
+    enabled: true,
+    fps: 30,
+    quality: 93,
+    maxWidth: 2560,
+    screenId: '0',
+    preferVp8: true,
+    videoCodec: 'vp9_444',
+  });
+  const vp9Cmd = bridgeWs.sent.find((m) => m.method === 'desktop.stream');
+  assert.ok(vp9Cmd, 'Bridge must receive updated desktop.stream when videoCodec changes to vp9_444');
+  assert.equal(vp9Cmd.params.videoCodec, 'vp9_444');
+
   hub.closeAll();
 });

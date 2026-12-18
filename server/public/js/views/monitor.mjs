@@ -9,7 +9,7 @@ const QUALITY_PRESETS = [
   { id: 'raw', label: '原画 2560p', short: '原画', maxWidth: 2560, quality: 93 },
 ];
 
-const FPS_OPTIONS = [1, 2, 3];
+const FPS_OPTIONS = [3, 30, 60];
 
 const HOTKEYS = [
   { label: 'Enter', payload: { action: 'key', key: 'Return' } },
@@ -31,8 +31,8 @@ function computeNormalizedCoords(viewportEl, imgEl, clientX, clientY) {
   const targetRect = rect.width > 0 && rect.height > 0 ? rect : vpRect;
   if (targetRect.width <= 0 || targetRect.height <= 0) return null;
 
-  const natW = imgEl.naturalWidth || 16;
-  const natH = imgEl.naturalHeight || 9;
+  const natW = imgEl.videoWidth || imgEl.naturalWidth || imgEl.width || 16;
+  const natH = imgEl.videoHeight || imgEl.naturalHeight || imgEl.height || 9;
   const boxRatio = targetRect.width / targetRect.height;
   const imgRatio = natW / natH;
 
@@ -60,6 +60,585 @@ function computeNormalizedCoords(viewportEl, imgEl, clientX, clientY) {
     relPxY: clientY - vpRect.top,
   };
 }
+
+function base64ToUint8(b64) {
+  const bin = atob(b64);
+  const len = bin.length;
+  const out = new Uint8Array(len);
+  for (let i = 0; i < len; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+async function decodeJpegSource(b64) {
+  if (typeof createImageBitmap === 'function' && typeof Blob !== 'undefined') {
+    const blob = new Blob([base64ToUint8(b64)], { type: 'image/jpeg' });
+    return createImageBitmap(blob);
+  }
+  return new Promise((resolve, reject) => {
+    const fallback = el('img', { decoding: 'async', draggable: 'false' });
+    fallback.onload = () => resolve(fallback);
+    fallback.onerror = reject;
+    fallback.src = `data:image/jpeg;base64,${b64}`;
+  });
+}
+
+function resolveWebCodecsString(frameCodec) {
+  if (frameCodec === 'vp9_444') return 'vp09.01.10.08';
+  if (frameCodec === 'vp9') return 'vp09.00.10.08';
+  return 'vp8';
+}
+
+function isVideoPacketCodec(frameCodec) {
+  return frameCodec === 'vp9_444' || frameCodec === 'vp9' || frameCodec === 'vp8';
+}
+
+// Shared FIFO offscreen Canvas compositor for hardware WebCodecs VP9-YUV444/VP9/VP8 stream + JPEG fallback + end-to-end ACK
+const desktopCompositor = (() => {
+  let masterCanvas = null;
+  let masterCtx = null;
+  let hasKeyframe = false;
+  let curScreenId = '0';
+  let lastSig = '';
+  let lastKeyframeRequestAt = 0;
+  let decodeChain = Promise.resolve();
+  let vp8Decoder = null;
+  let vp8NeedKeyframe = true;
+  let vp8ConfiguredSize = '';
+  let vp8ConfiguredCodec = '';
+  let vp8ErrorCount = 0;
+  let lastVp8Seq = 0;
+  let pendingVp8ScreenId = '0';
+  let activeActions = null;
+  const listeners = new Set();
+
+  function ensureCanvas() {
+    if (!masterCanvas && typeof document !== 'undefined') {
+      masterCanvas = document.createElement('canvas');
+      masterCtx = masterCanvas.getContext('2d', { alpha: false });
+      if (masterCtx) {
+        masterCtx.imageSmoothingEnabled = true;
+        masterCtx.imageSmoothingQuality = 'high';
+      }
+    }
+    return masterCtx;
+  }
+
+  function requestKeyframeThrottled(actions) {
+    const act = actions || activeActions;
+    const now = Date.now();
+    if (now - lastKeyframeRequestAt > 400) {
+      lastKeyframeRequestAt = now;
+      act?.requestDesktopKeyframe?.();
+    }
+  }
+
+  function resetVp8Decoder() {
+    vp8NeedKeyframe = true;
+    vp8ConfiguredSize = '';
+    vp8ConfiguredCodec = '';
+    if (vp8Decoder) {
+      try {
+        if (vp8Decoder.state !== 'closed') vp8Decoder.close();
+      } catch {
+        // ignore
+      }
+      vp8Decoder = null;
+    }
+  }
+
+  function ensureVp8Decoder(wcCodec, sizeKey) {
+    if (typeof VideoDecoder !== 'function' || typeof EncodedVideoChunk !== 'function') {
+      return null;
+    }
+    if (vp8Decoder && vp8Decoder.state === 'closed') {
+      vp8Decoder = null;
+    }
+    if (!vp8Decoder) {
+      vp8Decoder = new VideoDecoder({
+        output: (videoFrame) => {
+          vp8ErrorCount = 0;
+          try {
+            const ctx = ensureCanvas();
+            if (ctx && masterCanvas) {
+              const fw = videoFrame.displayWidth || videoFrame.codedWidth || 1920;
+              const fh = videoFrame.displayHeight || videoFrame.codedHeight || 1080;
+              if (masterCanvas.width !== fw || masterCanvas.height !== fh) {
+                masterCanvas.width = fw;
+                masterCanvas.height = fh;
+                ctx.imageSmoothingEnabled = true;
+                ctx.imageSmoothingQuality = 'high';
+              }
+              ctx.drawImage(videoFrame, 0, 0, fw, fh);
+              hasKeyframe = true;
+              curScreenId = pendingVp8ScreenId || curScreenId || '0';
+            }
+          } finally {
+            try {
+              videoFrame.close();
+            } catch {
+              // ignore
+            }
+          }
+          notify();
+        },
+        error: () => {
+          vp8ErrorCount += 1;
+          const failedHigherTier = vp8ConfiguredCodec && vp8ConfiguredCodec !== 'vp8';
+          resetVp8Decoder();
+          if (failedHigherTier && vp8ErrorCount >= 2) {
+            vp8ErrorCount = 0;
+            activeActions?.downgradeDesktopCodec?.();
+          } else {
+            requestKeyframeThrottled();
+          }
+        },
+      });
+    }
+    const targetWc = wcCodec || vp8ConfiguredCodec || 'vp8';
+    const codecMismatch = Boolean(vp8ConfiguredCodec && vp8ConfiguredCodec !== targetWc);
+    const sizeMismatch = Boolean(sizeKey && vp8ConfiguredSize && vp8ConfiguredSize !== sizeKey);
+    if (vp8Decoder.state !== 'configured' || codecMismatch || sizeMismatch) {
+      vp8Decoder.configure({ codec: targetWc, optimizeForLatency: true });
+      vp8ConfiguredCodec = targetWc;
+      vp8ConfiguredSize = sizeKey || vp8ConfiguredSize;
+      vp8NeedKeyframe = true;
+    }
+    return vp8Decoder;
+  }
+
+  function notify() {
+    if (!hasKeyframe || !masterCanvas) return;
+    const info = {
+      canvas: masterCanvas,
+      width: masterCanvas.width,
+      height: masterCanvas.height,
+      screenId: curScreenId,
+    };
+    for (const fn of listeners) {
+      try {
+        fn(info);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function blitTo(targetCanvas) {
+    if (!hasKeyframe || !masterCanvas || !targetCanvas) return false;
+    if (targetCanvas.width !== masterCanvas.width || targetCanvas.height !== masterCanvas.height) {
+      targetCanvas.width = masterCanvas.width;
+      targetCanvas.height = masterCanvas.height;
+    }
+    const ctx = targetCanvas.getContext('2d', { alpha: false });
+    if (!ctx) return false;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(masterCanvas, 0, 0);
+    return true;
+  }
+
+  function ingest(frame, actions) {
+    if (!frame || (!frame.jpegBase64 && !frame.vp8Base64)) return;
+    if (actions) activeActions = actions;
+    const ctx = ensureCanvas();
+    if (!ctx) return;
+
+    if (isVideoPacketCodec(frame.codec) && frame.vp8Base64) {
+      const sig = `${frame.codec}:${frame.seq || 0}:${frame.ts || 0}:${frame.vp8Base64.length}`;
+      if (sig === lastSig) {
+        if (hasKeyframe) notify();
+        return;
+      }
+      lastSig = sig;
+
+      const isKey = Boolean(frame.keyframe);
+      const wcCodec = resolveWebCodecsString(frame.codec);
+      const sizeKey = `${frame.codec}:${frame.width || 0}x${frame.height || 0}:${frame.screenId || '0'}`;
+      const seqNum = Number(frame.seq) || 0;
+
+      if (!isKey && seqNum > 0 && seqNum <= lastVp8Seq) {
+        actions?.ackDesktopFrame?.(seqNum);
+        return;
+      }
+
+      const decoder = ensureVp8Decoder(wcCodec, isKey ? sizeKey : '');
+      if (!decoder) {
+        if (seqNum) actions?.ackDesktopFrame?.(seqNum);
+        return;
+      }
+
+      const gapDetected =
+        !isKey &&
+        (vp8NeedKeyframe ||
+          vp8ConfiguredCodec !== wcCodec ||
+          (vp8ConfiguredSize && vp8ConfiguredSize !== sizeKey) ||
+          (lastVp8Seq > 0 && seqNum > 0 && seqNum !== lastVp8Seq + 1) ||
+          decoder.decodeQueueSize > 4);
+
+      if (gapDetected) {
+        if (seqNum) actions?.ackDesktopFrame?.(seqNum);
+        vp8NeedKeyframe = true;
+        requestKeyframeThrottled(actions);
+        return;
+      }
+
+      try {
+        if (isKey) {
+          vp8ConfiguredCodec = wcCodec;
+          vp8ConfiguredSize = sizeKey;
+          vp8NeedKeyframe = false;
+        }
+        if (seqNum > 0) {
+          lastVp8Seq = seqNum;
+        }
+        pendingVp8ScreenId = frame.screenId || '0';
+        const chunk = new EncodedVideoChunk({
+          type: isKey ? 'key' : 'delta',
+          timestamp: (seqNum || 1) * 16666,
+          data: base64ToUint8(frame.vp8Base64),
+        });
+        decoder.decode(chunk);
+        if (seqNum) actions?.ackDesktopFrame?.(seqNum);
+      } catch {
+        if (seqNum) actions?.ackDesktopFrame?.(seqNum);
+        const failedHigher = wcCodec !== 'vp8';
+        resetVp8Decoder();
+        if (failedHigher) {
+          actions?.downgradeDesktopCodec?.();
+        } else {
+          requestKeyframeThrottled(actions);
+        }
+      }
+      return;
+    }
+
+    const sig = `${frame.seq || 0}:${frame.ts || 0}:${frame.jpegBase64.length}`;
+    if (sig === lastSig) {
+      if (hasKeyframe) notify();
+      return;
+    }
+    lastSig = sig;
+
+    decodeChain = decodeChain
+      .then(async () => {
+        if (frame.patch && frame.keyframe === false) {
+          const mismatch =
+            !hasKeyframe ||
+            masterCanvas.width !== frame.width ||
+            masterCanvas.height !== frame.height ||
+            (frame.screenId && curScreenId && frame.screenId !== curScreenId);
+          if (mismatch) {
+            if (frame.seq) actions?.ackDesktopFrame?.(frame.seq);
+            const now = Date.now();
+            if (now - lastKeyframeRequestAt > 600) {
+              lastKeyframeRequestAt = now;
+              actions?.requestDesktopKeyframe?.();
+            }
+            return;
+          }
+          const bmp = await decodeJpegSource(frame.jpegBase64);
+          try {
+            ctx.drawImage(bmp, frame.patch.x, frame.patch.y, frame.patch.w, frame.patch.h);
+          } finally {
+            bmp.close?.();
+          }
+        } else {
+          const bmp = await decodeJpegSource(frame.jpegBase64);
+          try {
+            const fw = frame.width || bmp.width || 1600;
+            const fh = frame.height || bmp.height || 900;
+            if (masterCanvas.width !== fw || masterCanvas.height !== fh) {
+              masterCanvas.width = fw;
+              masterCanvas.height = fh;
+            }
+            ctx.drawImage(bmp, 0, 0, fw, fh);
+            hasKeyframe = true;
+            curScreenId = frame.screenId || '0';
+          } finally {
+            bmp.close?.();
+          }
+        }
+
+        if (frame.seq) {
+          actions?.ackDesktopFrame?.(frame.seq);
+        }
+        notify();
+      })
+      .catch(() => {
+        if (frame.seq) actions?.ackDesktopFrame?.(frame.seq);
+      });
+  }
+
+  function subscribe(fn) {
+    listeners.add(fn);
+    return () => listeners.delete(fn);
+  }
+
+  return {
+    ingest,
+    blitTo,
+    subscribe,
+    isReady: () => hasKeyframe && Boolean(masterCanvas),
+    getDimensions: () => ({
+      width: masterCanvas?.width || 0,
+      height: masterCanvas?.height || 0,
+    }),
+  };
+})();
+
+// Shared WebRTC P2P direct video + DataChannel engine with automatic Cloud Relay fallback
+const desktopP2pClient = (() => {
+  let pc = null;
+  let dc = null;
+  let mediaStream = null;
+  let connected = false;
+  let connecting = false;
+  let cooldownUntil = 0;
+  let connectGuardTimer = null;
+  let bootstrapTimer = null;
+  let bootstrapBusy = false;
+  const listeners = new Set();
+
+  function notify() {
+    for (const fn of listeners) {
+      try {
+        fn();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function sendControl(payload) {
+    if (!connected || !dc || dc.readyState !== 'open') return false;
+    try {
+      dc.send(JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function updateParams(params) {
+    if (!dc || dc.readyState !== 'open') return false;
+    try {
+      dc.send(JSON.stringify({ type: 'stream.params', ...params }));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function teardown({ actions = null, cooldownMs = 0, notifyRemote = false } = {}) {
+    if (connectGuardTimer) {
+      clearTimeout(connectGuardTimer);
+      connectGuardTimer = null;
+    }
+    const hadPc = pc;
+    pc = null;
+    dc = null;
+    mediaStream = null;
+    connected = false;
+    connecting = false;
+    if (cooldownMs > 0) {
+      cooldownUntil = Date.now() + cooldownMs;
+    }
+    if (hadPc) {
+      try {
+        hadPc.ontrack = null;
+        hadPc.onconnectionstatechange = null;
+        hadPc.close();
+      } catch {
+        // ignore
+      }
+    }
+    actions?.setP2pDesktopBridge?.({ active: false });
+    if (notifyRemote) {
+      api.desktopWebrtcClose().catch(() => {});
+    }
+    notify();
+  }
+
+  function waitForIceGather(peer, maxWaitMs = 420) {
+    if (peer.iceGatheringState === 'complete') return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        peer.removeEventListener?.('icegatheringstatechange', onState);
+        resolve();
+      };
+      const onState = () => {
+        if (peer.iceGatheringState === 'complete') finish();
+      };
+      peer.addEventListener?.('icegatheringstatechange', onState);
+      setTimeout(finish, maxWaitMs);
+    });
+  }
+
+  async function ensureActive({ store, actions }) {
+    const st = store.getState();
+    const wants =
+      typeof document !== 'undefined' &&
+      document.visibilityState !== 'hidden' &&
+      st.authenticated &&
+      Boolean(st.bridge?.online) &&
+      (st.activeTab === 'monitor' || st.pipOpen);
+
+    if (!wants) {
+      if (pc || connecting) {
+        teardown({ actions, notifyRemote: true });
+      }
+      return;
+    }
+
+    // Immediate first-frame snapshot safeguard so viewer never stalls on "正在连接桌面画面…"
+    if (!connected && !desktopCompositor.isReady() && !bootstrapBusy && !bootstrapTimer) {
+      bootstrapTimer = setTimeout(async () => {
+        bootstrapTimer = null;
+        const cur = store.getState();
+        if (connected || desktopCompositor.isReady() || bootstrapBusy || !cur.bridge?.online) return;
+        if (cur.activeTab !== 'monitor' && !cur.pipOpen) return;
+        bootstrapBusy = true;
+        try {
+          const snap = await api.desktopSnapshot({
+            maxWidth: cur.monitorMaxWidth || 1600,
+            quality: cur.monitorQuality || 82,
+            screenId: cur.monitorScreenId || '0',
+          });
+          if (snap?.jpegBase64) {
+            actions.pushDesktopFrame?.(snap);
+          }
+        } catch {
+          // stream will continue retrying
+        } finally {
+          bootstrapBusy = false;
+        }
+      }, 350);
+    }
+
+    if (typeof RTCPeerConnection !== 'function') return;
+    if (pc || connecting || Date.now() < cooldownUntil) return;
+
+    connecting = true;
+    let localPc = null;
+    try {
+      localPc = new RTCPeerConnection({
+        iceServers: [{ urls: ['stun:stun.miwifi.com:3478', 'stun:stun.cloudflare.com:3478'] }],
+      });
+      pc = localPc;
+
+      const ctrlDc = localPc.createDataChannel('control', { ordered: true });
+      dc = ctrlDc;
+      ctrlDc.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(String(ev.data || ''));
+          if (msg?.type === 'desktop.locked') {
+            store.setState({ monitorUnlocked: false, monitorExpiresAt: null });
+            showToast('触控已切回只读锁定，请重新点「解锁触控」', { duration: 2200 });
+          }
+        } catch {
+          // ignore
+        }
+      };
+      ctrlDc.onopen = () => {
+        const cur = store.getState();
+        updateParams({
+          fps: cur.monitorFps || 30,
+          maxWidth: cur.monitorMaxWidth || 1600,
+          screenId: cur.monitorScreenId || '0',
+        });
+      };
+
+      localPc.addTransceiver('video', { direction: 'recvonly' });
+      localPc.ontrack = (ev) => {
+        if (pc !== localPc) return;
+        mediaStream =
+          (ev.streams && ev.streams[0]) ||
+          (typeof MediaStream !== 'undefined' ? new MediaStream([ev.track]) : null);
+        notify();
+      };
+
+      localPc.onconnectionstatechange = () => {
+        if (pc !== localPc) return;
+        const cst = localPc.connectionState;
+        if (cst === 'connected') {
+          if (connectGuardTimer) {
+            clearTimeout(connectGuardTimer);
+            connectGuardTimer = null;
+          }
+          connected = true;
+          connecting = false;
+          actions?.setP2pDesktopBridge?.({
+            active: true,
+            sendControl,
+            updateParams,
+          });
+          notify();
+        } else if (cst === 'failed' || cst === 'disconnected' || cst === 'closed') {
+          teardown({ actions, cooldownMs: 300_000 });
+        }
+      };
+
+      const offer = await localPc.createOffer();
+      await localPc.setLocalDescription(offer);
+      await waitForIceGather(localPc, 420);
+      if (pc !== localPc) return;
+
+      const cur = store.getState();
+      const res = await api.desktopWebrtcOffer({
+        sdp: localPc.localDescription.sdp,
+        type: localPc.localDescription.type,
+        fps: Math.max(3, cur.monitorFps || 30),
+        maxWidth: cur.monitorMaxWidth || 1600,
+        screenId: cur.monitorScreenId || '0',
+      });
+      if (pc !== localPc) return;
+      if (!res?.ok || !res?.sdp) {
+        teardown({ actions, cooldownMs: 300_000 });
+        return;
+      }
+
+      await localPc.setRemoteDescription({ type: res.type || 'answer', sdp: res.sdp });
+      connecting = false;
+      connectGuardTimer = setTimeout(() => {
+        if (pc === localPc && localPc.connectionState !== 'connected') {
+          teardown({ actions, cooldownMs: 300_000, notifyRemote: true });
+        }
+      }, 4500);
+    } catch {
+      if (pc === localPc || !pc) {
+        teardown({ actions, cooldownMs: 300_000 });
+      }
+    }
+  }
+
+  function attachVideo(videoEl) {
+    if (!videoEl || !connected || !mediaStream) return false;
+    videoEl.muted = true;
+    videoEl.playsInline = true;
+    if (videoEl.srcObject !== mediaStream) {
+      videoEl.srcObject = mediaStream;
+      videoEl.play?.().catch?.(() => {});
+    }
+    return true;
+  }
+
+  function subscribe(fn) {
+    listeners.add(fn);
+    return () => listeners.delete(fn);
+  }
+
+  return {
+    ensureActive,
+    attachVideo,
+    subscribe,
+    isConnected: () => connected && Boolean(mediaStream),
+  };
+})();
 
 function formatLeaseRemaining(expiresAt) {
   if (!expiresAt) return '触控已解锁 · 10分钟内有效';
@@ -98,25 +677,43 @@ export function createMonitorView({ store, actions }) {
     prevStreamPreset: null,
   };
 
-  const imgEl = el('img', {
+  const imgEl = el('canvas', {
     className: 'monitor-img',
-    alt: 'Windows 桌面实时画面',
+    'aria-label': 'Windows 桌面实时画面',
     draggable: 'false',
     style: { display: 'none' },
   });
+  const videoEl = el('video', {
+    className: 'monitor-img',
+    'aria-label': 'Windows 桌面 P2P 实时画面',
+    autoplay: true,
+    playsinline: true,
+    muted: true,
+    draggable: 'false',
+    style: { display: 'none' },
+  });
+  videoEl.addEventListener('loadedmetadata', () => syncMonitorCanvasDisplay());
+  videoEl.addEventListener('playing', () => syncMonitorCanvasDisplay());
   const emptyOverlay = el(
     'div',
     { className: 'empty-state' },
     el('div', { className: 'empty-icon' }, createIcon('monitor', 22)),
     el('p', { className: 'empty-title', text: '正在连接桌面画面…' }),
-    el('p', { className: 'empty-desc', text: '仅在查看时低功耗传输，切出页面自动停止。' })
+    el('p', { className: 'empty-desc', text: '优先尝试 P2P 低延迟直连，不可达时自动切换云中继。' })
   );
   const cursorDot = el('div', {
     className: 'monitor-cursor-dot',
     style: { left: '50%', top: '50%', display: 'none' },
   });
 
-  const viewport = el('div', { className: 'monitor-viewport' }, imgEl, emptyOverlay, cursorDot);
+  const viewport = el('div', { className: 'monitor-viewport' }, videoEl, imgEl, emptyOverlay, cursorDot);
+
+  function getActiveMonitorMedia() {
+    if (desktopP2pClient.isConnected() && videoEl.style.display !== 'none' && videoEl.videoWidth > 0) {
+      return videoEl;
+    }
+    return imgEl;
+  }
 
   function spawnRipple(px, py) {
     const ripple = el('div', {
@@ -155,13 +752,16 @@ export function createMonitorView({ store, actions }) {
       local.panX = 0;
       local.panY = 0;
       imgEl.style.transform = '';
+      videoEl.style.transform = '';
     } else {
       const vpRect = viewport.getBoundingClientRect();
       const maxPanX = ((local.zoom - 1) * (vpRect.width || 640)) / 2;
       const maxPanY = ((local.zoom - 1) * (vpRect.height || 360)) / 2;
       local.panX = Math.max(-maxPanX, Math.min(maxPanX, local.panX));
       local.panY = Math.max(-maxPanY, Math.min(maxPanY, local.panY));
-      imgEl.style.transform = `translate(${local.panX.toFixed(1)}px, ${local.panY.toFixed(1)}px) scale(${local.zoom.toFixed(3)})`;
+      const tf = `translate(${local.panX.toFixed(1)}px, ${local.panY.toFixed(1)}px) scale(${local.zoom.toFixed(3)})`;
+      imgEl.style.transform = tf;
+      videoEl.style.transform = tf;
     }
     fsZoomLabel.textContent = `${local.zoom.toFixed(1)}×`;
   }
@@ -238,7 +838,7 @@ export function createMonitorView({ store, actions }) {
     }
     if (local.controlMode !== 'direct') return;
 
-    const coords = computeNormalizedCoords(viewport, imgEl, ev.clientX, ev.clientY);
+    const coords = computeNormalizedCoords(viewport, getActiveMonitorMedia(), ev.clientX, ev.clientY);
     if (!coords) return;
 
     if (!isMouse || local.zoom > 1.01) {
@@ -334,7 +934,7 @@ export function createMonitorView({ store, actions }) {
       return;
     }
     if (local.controlMode !== 'direct') return;
-    const coords = computeNormalizedCoords(viewport, imgEl, ev.clientX, ev.clientY);
+    const coords = computeNormalizedCoords(viewport, getActiveMonitorMedia(), ev.clientX, ev.clientY);
     if (!coords) return;
 
     local.cursorX = coords.x;
@@ -366,8 +966,8 @@ export function createMonitorView({ store, actions }) {
         return;
       }
       const st = store.getState();
-      if (!st.monitorUnlocked || !local.isFullscreen) return;
-      const coords = computeNormalizedCoords(viewport, imgEl, ev.clientX, ev.clientY);
+      if (!st.monitorUnlocked) return;
+      const coords = computeNormalizedCoords(viewport, getActiveMonitorMedia(), ev.clientX, ev.clientY);
       if (!coords) return;
       ev.preventDefault();
       dispatchControl({ action: 'scroll', x: coords.x, y: coords.y, dy: ev.deltaY < 0 ? 3 : -3 });
@@ -774,12 +1374,29 @@ export function createMonitorView({ store, actions }) {
     },
   });
 
+  const fsQualityBtn = el('button', {
+    type: 'button',
+    className: 'fs-hud-btn',
+    title: '一键切换画面清晰度',
+    text: '原画',
+    onClick: () => {
+      const st = store.getState();
+      const idx = QUALITY_PRESETS.findIndex((q) => q.maxWidth === st.monitorMaxWidth);
+      const next = QUALITY_PRESETS[(idx + 1 + QUALITY_PRESETS.length) % QUALITY_PRESETS.length];
+      local.prevStreamPreset = null;
+      store.setState({ monitorMaxWidth: next.maxWidth, monitorQuality: next.quality });
+      actions.syncDesktopStream();
+      showToast(`清晰度已切换为 ${next.label}`, { duration: 1100 });
+    },
+  });
+
   const fsHud = el(
     'div',
     { className: 'fs-hud', style: { display: 'none' } },
     fsLockBtn,
     fsTapBtn,
     fsScreenBtn,
+    fsQualityBtn,
     el('span', { className: 'fs-hud-divider' }),
     fsZoomOutBtn,
     fsZoomLabel,
@@ -898,9 +1515,9 @@ export function createMonitorView({ store, actions }) {
     document.body.appendChild(stageCard);
 
     const st = store.getState();
-    if (st.monitorMaxWidth < 1920) {
+    if (st.monitorMaxWidth < 2560 || st.monitorQuality < 93) {
       local.prevStreamPreset = { maxWidth: st.monitorMaxWidth, quality: st.monitorQuality };
-      store.setState({ monitorMaxWidth: 1920, monitorQuality: 88 });
+      store.setState({ monitorMaxWidth: 2560, monitorQuality: 93 });
       actions.syncDesktopStream();
     }
 
@@ -1031,15 +1648,23 @@ export function createMonitorView({ store, actions }) {
     }, 15_000);
   }
 
-  function applyFrame(frame) {
-    if (frame && frame.jpegBase64) {
-      if (frame.ts !== local.lastFrameTs) {
-        local.lastFrameTs = frame.ts;
-        imgEl.src = `data:image/jpeg;base64,${frame.jpegBase64}`;
-      }
+  function syncMonitorCanvasDisplay() {
+    if (desktopP2pClient.attachVideo(videoEl) && videoEl.videoWidth > 0) {
+      videoEl.style.display = 'block';
+      imgEl.style.display = 'none';
+      emptyOverlay.style.display = 'none';
+      resBadge.className = 'p2p-pill';
+      resBadge.textContent = `P2P 直连 · ${videoEl.videoWidth}×${videoEl.videoHeight}`;
+      viewportExpandBtn.style.display = !local.isFullscreen ? 'inline-flex' : 'none';
+      return;
+    }
+    videoEl.style.display = 'none';
+    resBadge.className = 'muted-sm';
+    if (desktopCompositor.blitTo(imgEl)) {
+      const dims = desktopCompositor.getDimensions();
       imgEl.style.display = 'block';
       emptyOverlay.style.display = 'none';
-      resBadge.textContent = `${frame.width || '?'}×${frame.height || '?'}`;
+      resBadge.textContent = `${desktopP2pClient.isConnected() ? 'P2P 直连 · ' : ''}${dims.width || '?'}×${dims.height || '?'}`;
       viewportExpandBtn.style.display = !local.isFullscreen ? 'inline-flex' : 'none';
     } else {
       imgEl.style.display = 'none';
@@ -1049,22 +1674,38 @@ export function createMonitorView({ store, actions }) {
     }
   }
 
-  actions.subscribeDesktopFrame?.((frame) => {
+  desktopCompositor.subscribe(() => {
     if (store.getState().activeTab === 'monitor' || local.isFullscreen) {
-      applyFrame(frame);
+      syncMonitorCanvasDisplay();
+    }
+  });
+
+  desktopP2pClient.subscribe(() => {
+    if (store.getState().activeTab === 'monitor' || local.isFullscreen) {
+      syncMonitorCanvasDisplay();
+    }
+  });
+
+  actions.subscribeDesktopFrame?.((frame) => {
+    if (frame && (frame.jpegBase64 || frame.vp8Base64)) {
+      desktopCompositor.ingest(frame, actions);
     }
   });
 
   function render(state) {
+    desktopP2pClient.ensureActive({ store, actions });
     if (local.isFullscreen && state.activeTab !== 'monitor') {
       exitFullscreen();
       return;
     }
     const unlocked = Boolean(state.monitorUnlocked);
 
-    // Update frame image cleanly via decoupled frame channel
+    // Blit latest composited desktop canvas (and ingest initial snapshot if present)
     const frame = actions.getLatestDesktopFrame?.() || null;
-    applyFrame(frame);
+    if (frame && (frame.jpegBase64 || frame.vp8Base64)) {
+      desktopCompositor.ingest(frame, actions);
+    }
+    syncMonitorCanvasDisplay();
 
     // Real Server Lease Lock button
     clear(lockBtn);
@@ -1098,7 +1739,10 @@ export function createMonitorView({ store, actions }) {
 
     // Fullscreen HUD & quick expand FAB sync
     viewport.classList.toggle('is-unlocked', unlocked && local.controlMode === 'direct');
-    viewportExpandBtn.style.display = !local.isFullscreen && Boolean(frame && frame.jpegBase64) ? 'inline-flex' : 'none';
+    viewportExpandBtn.style.display =
+      !local.isFullscreen && (desktopP2pClient.isConnected() || desktopCompositor.isReady())
+        ? 'inline-flex'
+        : 'none';
     fsHud.style.display = local.isFullscreen && !local.fsHudCollapsed ? 'inline-flex' : 'none';
     fsHudRestoreBtn.style.display = local.isFullscreen && local.fsHudCollapsed ? 'inline-flex' : 'none';
     fsKeyDeck.style.display = local.isFullscreen && local.fsKeyboardOpen ? 'flex' : 'none';
@@ -1156,7 +1800,8 @@ export function createMonitorView({ store, actions }) {
 
     // Compact Quality/FPS Popover trigger label
     const activePreset =
-      QUALITY_PRESETS.find((q) => q.maxWidth === state.monitorMaxWidth) || QUALITY_PRESETS[1];
+      QUALITY_PRESETS.find((q) => q.maxWidth === state.monitorMaxWidth) || QUALITY_PRESETS[3];
+    fsQualityBtn.textContent = activePreset.short;
     clear(streamTriggerBtn);
     streamTriggerBtn.appendChild(createIcon('sliders', 13));
     streamTriggerBtn.appendChild(el('span', { text: `${activePreset.short} · ${state.monitorFps}fps` }));
@@ -1271,8 +1916,49 @@ export function createPipWidget({ store, actions }) {
 
   let currentWidth = store.getState().pipWidth || (isDesktopInitial ? 280 : 220);
 
-  const img = el('img', { alt: '桌面画中画预览', draggable: 'false', style: { display: 'none' } });
+  const img = el('canvas', {
+    className: 'pip-canvas',
+    'aria-label': '桌面画中画预览',
+    draggable: 'false',
+    style: { display: 'none' },
+  });
+  const pipVideo = el('video', {
+    className: 'pip-video',
+    'aria-label': '桌面画中画 P2P 预览',
+    autoplay: true,
+    playsinline: true,
+    muted: true,
+    draggable: 'false',
+    style: { display: 'none' },
+  });
+  pipVideo.addEventListener('loadedmetadata', () => syncPipCanvasDisplay());
+  pipVideo.addEventListener('playing', () => syncPipCanvasDisplay());
+  const pipTitleLabel = el('span', { text: '画中画', style: { whiteSpace: 'nowrap' } });
   const placeholder = el('span', { className: 'muted-sm', text: '正在拉取桌面画面…' });
+
+  let pipLockBusy = false;
+  const pipLockBtn = el('button', {
+    type: 'button',
+    className: 'pip-lock-btn',
+    title: '直接在画中画解锁或锁定触控',
+    text: '只读',
+    onClick: async (ev) => {
+      ev.stopPropagation();
+      if (pipLockBusy) return;
+      pipLockBusy = true;
+      pipLockBtn.disabled = true;
+      try {
+        if (store.getState().monitorUnlocked) {
+          await actions.lockDesktop();
+        } else {
+          await actions.unlockDesktop();
+        }
+      } finally {
+        pipLockBusy = false;
+        pipLockBtn.disabled = false;
+      }
+    },
+  });
 
   const sizeBtn = el('button', {
     type: 'button',
@@ -1369,12 +2055,13 @@ export function createPipWidget({ store, actions }) {
       'span',
       { className: 'row-gap', style: { gap: '5px', minWidth: '0', overflow: 'hidden' } },
       el('span', { className: 'status-dot is-pulse' }),
-      el('span', { text: '画中画', style: { whiteSpace: 'nowrap' } })
+      pipTitleLabel
     ),
     el(
       'div',
       { className: 'row-gap', style: { gap: '3px', flexShrink: '0' } },
       pipScreenBtn,
+      pipLockBtn,
       sizeBtn,
       pipCaptureBtn,
       expandBtn,
@@ -1397,10 +2084,110 @@ export function createPipWidget({ store, actions }) {
     'div',
     {
       className: 'pip-stage',
-      onClick: () => actions.switchTab('monitor'),
     },
+    pipVideo,
     img,
     placeholder
+  );
+
+  function getActivePipMedia() {
+    if (desktopP2pClient.isConnected() && pipVideo.style.display !== 'none' && pipVideo.videoWidth > 0) {
+      return pipVideo;
+    }
+    return img;
+  }
+
+  function spawnPipRipple(px, py) {
+    const ripple = el('div', {
+      className: 'tap-ripple',
+      style: { left: `${px}px`, top: `${py}px` },
+    });
+    stage.appendChild(ripple);
+    setTimeout(() => {
+      if (ripple.parentNode) ripple.parentNode.removeChild(ripple);
+    }, 360);
+  }
+
+  let pipDownX = 0;
+  let pipDownY = 0;
+  let pipDownButton = 0;
+  let pipPressTimer = null;
+  let pipLongPressed = false;
+  let pipPointerActive = false;
+
+  stage.addEventListener('contextmenu', (ev) => ev.preventDefault());
+  stage.addEventListener('dragstart', (ev) => ev.preventDefault());
+
+  stage.addEventListener('pointerdown', (ev) => {
+    const isMouse = ev.pointerType === 'mouse';
+    if (isMouse && ev.button !== 0 && ev.button !== 2) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    pipPointerActive = true;
+    pipDownX = ev.clientX;
+    pipDownY = ev.clientY;
+    pipDownButton = ev.button || 0;
+    pipLongPressed = false;
+    clearTimeout(pipPressTimer);
+
+    const st = store.getState();
+    if (!isMouse && st.monitorUnlocked) {
+      const coords = computeNormalizedCoords(stage, getActivePipMedia(), ev.clientX, ev.clientY);
+      if (coords) {
+        pipPressTimer = setTimeout(() => {
+          pipLongPressed = true;
+          spawnPipRipple(coords.relPxX, coords.relPxY);
+          triggerHaptic();
+          actions.sendDesktopInput({ action: 'rclick', x: coords.x, y: coords.y });
+        }, 480);
+      }
+    }
+  });
+
+  stage.addEventListener('pointermove', (ev) => {
+    if (!pipPointerActive) return;
+    if (Math.hypot(ev.clientX - pipDownX, ev.clientY - pipDownY) > 10) {
+      clearTimeout(pipPressTimer);
+    }
+  });
+
+  stage.addEventListener('pointerup', (ev) => {
+    clearTimeout(pipPressTimer);
+    if (!pipPointerActive) return;
+    pipPointerActive = false;
+    if (pipLongPressed) return;
+    if (Math.hypot(ev.clientX - pipDownX, ev.clientY - pipDownY) > 10) return;
+
+    const st = store.getState();
+    if (!st.monitorUnlocked) {
+      showToast('画中画当前只读，点击上方「解锁」即可直接操控屏幕', { duration: 1800 });
+      return;
+    }
+    const coords = computeNormalizedCoords(stage, getActivePipMedia(), ev.clientX, ev.clientY);
+    if (!coords) return;
+    spawnPipRipple(coords.relPxX, coords.relPxY);
+    triggerHaptic();
+    const isMouse = ev.pointerType === 'mouse';
+    const act = isMouse && (ev.button === 2 || pipDownButton === 2) ? 'rclick' : 'click';
+    actions.sendDesktopInput({ action: act, x: coords.x, y: coords.y });
+  });
+
+  stage.addEventListener('pointercancel', () => {
+    clearTimeout(pipPressTimer);
+    pipPointerActive = false;
+  });
+
+  stage.addEventListener(
+    'wheel',
+    (ev) => {
+      const st = store.getState();
+      if (!st.monitorUnlocked) return;
+      const coords = computeNormalizedCoords(stage, getActivePipMedia(), ev.clientX, ev.clientY);
+      if (!coords) return;
+      ev.preventDefault();
+      actions.sendDesktopInput({ action: 'scroll', x: coords.x, y: coords.y, dy: ev.deltaY < 0 ? 3 : -3 });
+    },
+    { passive: false }
   );
 
   const widget = el(
@@ -1542,26 +2329,52 @@ export function createPipWidget({ store, actions }) {
     }
   });
 
-  function applyPipFrame(frame) {
-    if (frame && frame.jpegBase64 && frame.ts !== lastTs) {
-      lastTs = frame.ts;
-      img.src = `data:image/jpeg;base64,${frame.jpegBase64}`;
+  function syncPipCanvasDisplay() {
+    if (desktopP2pClient.attachVideo(pipVideo) && pipVideo.videoWidth > 0) {
+      pipVideo.style.display = 'block';
+      img.style.display = 'none';
+      placeholder.style.display = 'none';
+      pipTitleLabel.textContent = '画中画 · P2P';
+      return;
+    }
+    pipVideo.style.display = 'none';
+    pipTitleLabel.textContent = '画中画';
+    if (desktopCompositor.blitTo(img)) {
       img.style.display = 'block';
       placeholder.style.display = 'none';
     }
   }
 
-  actions.subscribeDesktopFrame?.((frame) => {
+  desktopCompositor.subscribe(() => {
     const st = store.getState();
     if (st.pipOpen && st.activeTab !== 'monitor') {
-      applyPipFrame(frame);
+      syncPipCanvasDisplay();
+    }
+  });
+
+  desktopP2pClient.subscribe(() => {
+    const st = store.getState();
+    if (st.pipOpen && st.activeTab !== 'monitor') {
+      syncPipCanvasDisplay();
+    }
+  });
+
+  actions.subscribeDesktopFrame?.((frame) => {
+    if (frame && (frame.jpegBase64 || frame.vp8Base64)) {
+      desktopCompositor.ingest(frame, actions);
     }
   });
 
   function render(state) {
+    desktopP2pClient.ensureActive({ store, actions });
     const visible = Boolean(state.pipOpen && state.activeTab !== 'monitor');
     widget.style.display = visible ? 'block' : 'none';
     if (!visible) return;
+
+    const unlocked = Boolean(state.monitorUnlocked);
+    pipLockBtn.className = unlocked ? 'pip-lock-btn is-unlocked' : 'pip-lock-btn';
+    pipLockBtn.textContent = unlocked ? '操控中' : '解锁';
+    stage.classList.toggle('is-unlocked', unlocked);
 
     const screens = Array.isArray(state.monitorScreens) ? state.monitorScreens : [];
     if (screens.length > 1) {
@@ -1573,7 +2386,11 @@ export function createPipWidget({ store, actions }) {
       pipScreenBtn.style.display = 'none';
     }
 
-    applyPipFrame(actions.getLatestDesktopFrame?.() || null);
+    const latest = actions.getLatestDesktopFrame?.() || null;
+    if (latest && (latest.jpegBase64 || latest.vp8Base64)) {
+      desktopCompositor.ingest(latest, actions);
+    }
+    syncPipCanvasDisplay();
   }
 
   return { root: widget, render };

@@ -1090,6 +1090,24 @@ export function createApp({
       return replyJson(200, { ok: true, ...result });
     }
 
+    if (pathname === '/api/desktop/webrtc' && method === 'POST') {
+      const body = await readJsonBody(req, 128 * 1024);
+      const webrtcAction = body.action === 'close' ? 'close' : 'offer';
+      const result = await hub.callBridge(
+        'desktop.stream',
+        {
+          webrtcAction,
+          sdp: body.sdp,
+          type: body.type || 'offer',
+          fps: Number(body.fps) || 30,
+          maxWidth: Number(body.maxWidth) || 1920,
+          screenId: body.screenId || '0',
+        },
+        { timeoutMs: 15_000 }
+      );
+      return replyJson(200, { ok: true, ...result });
+    }
+
     return replyJson(404, { ok: false, error: 'Not Found' });
   }
 

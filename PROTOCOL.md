@@ -161,7 +161,8 @@ Server -> Client messages:
 
 ### Desktop Live View & Lease-Locked Control
 - `GET  /api/desktop/snapshot` -> single desktop screenshot JPEG (on-demand; default `maxWidth=1600`, `quality=86`; optional `screenId`; Bridge encodes JPEG with `4:4:4` subsampling when `quality >= 75`, cap `2560p / q95`)
-- `desktop.subscribe` (WS) / `desktop.stream` (RPC) -> default `1600p / q84`, presets `1280p / 1600p / 1920p / 2560p`, cap `2560p / q95`
+- `POST /api/desktop/webrtc` -> optional WebRTC P2P SDP offer/answer & session close (`webrtcAction: "offer" | "close"`) with lease-guarded DataChannel input
+- `desktop.subscribe` (WS) / `desktop.stream` (RPC) -> negotiates `videoCodec` (`"vp9_444" | "vp9" | "vp8" | ""`) + `preferVp8`, `fps` (`3 / 30 / 60`), presets `1280p / 1600p / 1920p / 2560p` (default client preset `2560p / q93`), paired with end-to-end `desktop.ack` flow control and `desktop.keyframe` recovery
 - `GET  /api/desktop/lock-state` -> `{ ok: true, unlocked: boolean, expiresAt: string | null }`
 - `POST /api/desktop/unlock` -> grants 10-minute (`600s`) control lease bound to `session.jti`, sends `desktop.arm` (`{ armed: true, ttlSec: 600 }`) to bridge, audits `desktop.unlock` -> `{ ok: true, unlocked: true, expiresAt, ttlSec: 600 }`
 - `POST /api/desktop/lock` -> immediately clears lease, sends `desktop.arm` (`{ armed: false, ttlSec: 0 }`) to bridge, audits `desktop.lock` -> `{ ok: true, unlocked: false }`
