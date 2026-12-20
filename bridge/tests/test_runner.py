@@ -372,6 +372,11 @@ class RunnerAndConfigTests(unittest.IsolatedAsyncioTestCase):
                 "watch.set",
                 "desktop.stream",
                 "voice.transcribe",
+                "deskdive.status",
+                "deskdive.observe",
+                "deskdive.annotate",
+                "deskdive.act",
+                "deskdive.stop",
             }
             self.assertEqual(set(runner.dispatcher._handlers.keys()), expected_methods)
 
@@ -930,6 +935,119 @@ class RunnerAndConfigTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 translator.close()
 
+
+
+    async def test_deskdive_rpc_handlers_lease_guard_and_fast_lane_stop(self) -> None:
+        from unittest.mock import AsyncMock, MagicMock
+        from agy_bridge.runner import BRIDGE_CAPABILITIES
+
+        self.assertIn("deskdive", BRIDGE_CAPABILITIES)
+
+        fake_dd = MagicMock()
+        fake_dd.status = AsyncMock(return_value={"available": True, "state": "idle"})
+        fake_dd.observe = AsyncMock(return_value={"status": "full", "observationId": 1, "jpegBase64": "AAA"})
+        fake_dd.annotate = AsyncMock(return_value={"ok": True, "result": {}})
+        fake_dd.act = AsyncMock(return_value={"ok": True, "result": {"done": True}})
+        fake_dd.stop = AsyncMock(return_value={"ok": True, "state": "stopped"})
+        fake_dd.emergency_cleanup = AsyncMock(return_value=None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctrl = DesktopController(screen_backend=None, input_backend=None)
+            dispatcher = BridgeDispatcher(
+                conv_client=_FakeConvClient(),
+                agent_api=_FakeAgentApi(),
+                project_registry=ProjectRegistry(root / "projects"),
+                transcript_reader=TranscriptReader(brain_dir=root / "brain"),
+                fleet_orchestrator=FleetOrchestrator(_FakeConvClient(), _FakeAgentApi(), TranscriptReader(root / "brain")),
+                files_service=WorkspaceFilesService(ProjectRegistry(root / "projects"), root / "brain"),
+                desktop_controller=ctrl,
+                quota_service=QuotaService(command_runner=lambda c, t: asyncio.sleep(0, result=(0, "", ""))),
+                hostname="TEST",
+                deskdive_service=fake_dd,
+            )
+
+            # status, observe, annotate work without lease
+            r_st = await dispatcher.handle_rpc("dd-1", "deskdive.status", {})
+            self.assertTrue(r_st["ok"])
+            self.assertEqual(r_st["result"]["state"], "idle")
+
+            r_ob = await dispatcher.handle_rpc("dd-2", "deskdive.observe", {"maxSize": [800, 600]})
+            self.assertTrue(r_ob["ok"])
+            fake_dd.observe.assert_awaited_once_with(
+                max_size=[800, 600],
+                monitor_id=None,
+                roi=None,
+                since_observation_id=None,
+            )
+
+            r_an = await dispatcher.handle_rpc("dd-3", "deskdive.annotate", {"shapes": [], "baseRevision": 2})
+            self.assertTrue(r_an["ok"])
+            fake_dd.annotate.assert_awaited_once_with(shapes=[], base_revision=2)
+
+            # deskdive.act is blocked when disarmed
+            self.assertFalse(ctrl.is_armed)
+            r_act_locked = await dispatcher.handle_rpc("dd-4", "deskdive.act", {"action": {"text": "hi"}})
+            self.assertFalse(r_act_locked["ok"])
+            self.assertEqual(r_act_locked["error"]["code"], "DESKTOP_LOCKED")
+            fake_dd.act.assert_not_awaited()
+
+            # deskdive.stop works while disarmed!
+            r_stop = await dispatcher.handle_rpc("dd-5", "deskdive.stop", {})
+            self.assertTrue(r_stop["ok"])
+            fake_dd.stop.assert_awaited_once()
+
+            # deskdive.act succeeds when armed and triggers burst(0.8)
+            ctrl.arm(armed=True, ttl_sec=60)
+            dispatcher.desktop_wake_event.clear()
+            dispatcher.desktop_burst_until = 0.0
+            t0 = dispatcher._now_monotonic()
+            r_act_ok = await dispatcher.handle_rpc("dd-6", "deskdive.act", {"action": {"text": "hi"}})
+            self.assertTrue(r_act_ok["ok"])
+            fake_dd.act.assert_awaited_once()
+            self.assertTrue(dispatcher.desktop_wake_event.is_set())
+            self.assertGreaterEqual(dispatcher.desktop_burst_until - t0, 0.75)
+
+            # reset_live_streams schedules emergency_cleanup
+            dispatcher.reset_live_streams()
+            await asyncio.sleep(0.05)
+            fake_dd.emergency_cleanup.assert_awaited_once()
+
+            # deskdive.stop bypasses _rpc_sem in BridgeRunner._recv_loop
+            cfg = BridgeConfig(
+                relay_ws_url="ws://127.0.0.1:0/ws/bridge",
+                bridge_token="t",
+                bridge_id="b",
+                hostname="H",
+                ls_address="127.0.0.1:1234",
+                csrf_token="c",
+                agentapi_exe="agentapi",
+                app_data_dir=root / "app",
+                projects_dir=root / "projects",
+                thought_cache_db=root / "c.db",
+                pid_file=root / "p.pid",
+                config_path=root / "cfg.json",
+            )
+            runner = BridgeRunner(cfg, dispatcher, max_concurrent_rpc=1)
+            await runner._rpc_sem.acquire()  # saturate semaphore completely
+            sent: list[dict] = []
+
+            class _FakeWs:
+                def __aiter__(self):
+                    self._msgs = [json.dumps({"type": "rpc.req", "id": "fast-stop", "method": "deskdive.stop", "params": {}})]
+                    return self
+
+                async def __anext__(self):
+                    if not self._msgs:
+                        raise StopAsyncIteration
+                    return self._msgs.pop(0)
+
+                async def send(self, raw: str):
+                    sent.append(json.loads(raw))
+
+            await asyncio.wait_for(runner._recv_loop(_FakeWs()), timeout=1.0)
+            runner._rpc_sem.release()
+            self.assertTrue(any(m.get("id") == "fast-stop" and m.get("ok") for m in sent))
 
 if __name__ == "__main__":
     unittest.main()

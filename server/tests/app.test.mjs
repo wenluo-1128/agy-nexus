@@ -556,3 +556,244 @@ test('App v1.4 routes, dynamic APK discovery, gzip compression, voice AI, stop/t
     fs.rmSync(rootDir, { recursive: true, force: true });
   }
 });
+
+test('DeskDive REST routes and direct voice-command dispatch honor auth, lease lock, and audit rules', async () => {
+  const { createApp } = await loadApp();
+  const { hashPassword } = await loadAuth();
+
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-deskdive-'));
+  const dataDir = path.join(rootDir, 'data');
+  const publicDir = path.join(rootDir, 'public');
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(publicDir, { recursive: true });
+  fs.writeFileSync(path.join(publicDir, 'index.html'), '<!doctype html><title>AGY</title>', 'utf8');
+
+  const app = createApp({
+    username: 'admin',
+    passwordHash: hashPassword('DeskDive#Pass2026'),
+    sessionSecret: 'dd-session-secret-0123456789abcdef0123456789',
+    bridgeToken: 'dd-bridge-token-0123456789abcdef0123456789',
+    dataDir,
+    publicDir,
+    secureCookie: false,
+  });
+
+  await app.listen(0, '127.0.0.1');
+  const { port } = app.server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  let bridgeWs = null;
+  const rpcLog = [];
+  let nextTranscript = '帮我点开左下角终端';
+
+  try {
+    // 1. Unauthenticated requests rejected with 401
+    const unauthStatus = await fetch(`${baseUrl}/api/deskdive/status`);
+    assert.equal(unauthStatus.status, 401);
+    const unauthVoice = await fetch(`${baseUrl}/api/deskdive/voice-command`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({ text: 'test' }),
+    });
+    assert.equal(unauthVoice.status, 401);
+
+    // 2. Login
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({ username: 'admin', password: 'DeskDive#Pass2026' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const cookieHeader = (loginRes.headers.get('set-cookie') || '').split(';')[0];
+
+    // 3. Connect fake bridge
+    bridgeWs = new WebSocket(`ws://127.0.0.1:${port}/ws/bridge`, {
+      headers: { Authorization: 'Bearer dd-bridge-token-0123456789abcdef0123456789' },
+    });
+    await new Promise((resolve, reject) => {
+      bridgeWs.once('open', resolve);
+      bridgeWs.once('error', reject);
+    });
+    bridgeWs.send(JSON.stringify({ type: 'bridge.hello', hostname: 'WIN-DD', lsConnected: true }));
+
+    bridgeWs.on('message', (raw) => {
+      const msg = JSON.parse(String(raw));
+      if (msg.type !== 'rpc.req') return;
+      rpcLog.push({ method: msg.method, params: msg.params });
+
+      const reply = (result) => {
+        bridgeWs.send(JSON.stringify({ type: 'rpc.res', id: msg.id, ok: true, result }));
+      };
+
+      if (msg.method === 'desktop.arm') {
+        reply({ armed: msg.params.armed, ttlSec: msg.params.ttlSec });
+      } else if (msg.method === 'deskdive.status') {
+        reply({ connected: true, state: 'active', paused: false, revision: 3 });
+      } else if (msg.method === 'deskdive.observe') {
+        reply({ envelope: { revision: 3 }, width: 1920, height: 1080 });
+      } else if (msg.method === 'deskdive.annotate') {
+        reply({ drawn: (msg.params.shapes || []).length, revision: 4 });
+      } else if (msg.method === 'deskdive.act') {
+        reply({ executed: true, action: msg.params.action });
+      } else if (msg.method === 'deskdive.stop') {
+        reply({ stopped: true, clearAnnotations: msg.params.clearAnnotations });
+      } else if (msg.method === 'voice.transcribe') {
+        reply({ text: nextTranscript, engine: 'antigravity-ls', durationMs: 920 });
+      } else if (msg.method === 'conversations.send') {
+        reply({ sent: true, conversation: { id: msg.params.conversationId, title: 'DeskDive 测试会话' } });
+      } else if (msg.method === 'conversations.create') {
+        reply({ conversation: { id: 'conv-dd-created-1', title: msg.params.title } });
+      }
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 4. GET /api/deskdive/status
+    const stRes = await fetch(`${baseUrl}/api/deskdive/status`, { headers: { Cookie: cookieHeader } });
+    assert.equal(stRes.status, 200);
+    const stJson = await stRes.json();
+    assert.equal(stJson.ok, true);
+    assert.equal(stJson.state, 'active');
+
+    // 5. POST /api/deskdive/annotate works even when desktop is locked
+    const annRes = await fetch(`${baseUrl}/api/deskdive/annotate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader, Origin: baseUrl },
+      body: JSON.stringify({ shapes: [{ circle: { center: { x: 0.5, y: 0.5 }, radius_px: 36 } }], baseRevision: 3 }),
+    });
+    assert.equal(annRes.status, 200);
+    const annJson = await annRes.json();
+    assert.equal(annJson.ok, true);
+    assert.equal(annJson.drawn, 1);
+
+    // Invalid shapes rejected
+    const badAnnRes = await fetch(`${baseUrl}/api/deskdive/annotate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader, Origin: baseUrl },
+      body: JSON.stringify({ shapes: 'not-an-array' }),
+    });
+    assert.equal(badAnnRes.status, 400);
+
+    // 6. POST /api/deskdive/act returns 403 DESKTOP_LOCKED when locked
+    const lockedActRes = await fetch(`${baseUrl}/api/deskdive/act`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader, Origin: baseUrl },
+      body: JSON.stringify({ action: 'click', x: 0.2, y: 0.3 }),
+    });
+    assert.equal(lockedActRes.status, 403);
+    const lockedActJson = await lockedActRes.json();
+    assert.equal(lockedActJson.code, 'DESKTOP_LOCKED');
+
+    // 7. POST /api/deskdive/stop succeeds even while locked
+    const stopRes = await fetch(`${baseUrl}/api/deskdive/stop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader, Origin: baseUrl },
+      body: '',
+    });
+    assert.equal(stopRes.status, 200);
+    const stopJson = await stopRes.json();
+    assert.equal(stopJson.ok, true);
+    assert.equal(stopJson.stopped, true);
+    assert.equal(stopJson.clearAnnotations, true);
+
+    // 8. Unlock desktop -> POST /api/deskdive/act succeeds
+    const unlockRes = await fetch(`${baseUrl}/api/desktop/unlock`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader, Origin: baseUrl },
+      body: '{}',
+    });
+    assert.equal(unlockRes.status, 200);
+
+    const actRes = await fetch(`${baseUrl}/api/deskdive/act`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader, Origin: baseUrl },
+      body: JSON.stringify({ action: 'click', x: 0.2, y: 0.3 }),
+    });
+    assert.equal(actRes.status, 200);
+    const actJson = await actRes.json();
+    assert.equal(actJson.ok, true);
+    assert.equal(actJson.executed, true);
+
+    // 9. POST /api/deskdive/voice-command validates missing input
+    const missingVoiceRes = await fetch(`${baseUrl}/api/deskdive/voice-command`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader, Origin: baseUrl },
+      body: JSON.stringify({}),
+    });
+    assert.equal(missingVoiceRes.status, 400);
+    assert.equal((await missingVoiceRes.json()).code, 'INVALID_ARGUMENT');
+
+    // 10. POST /api/deskdive/voice-command transcribes audio and dispatches to conversations.send
+    const wavB64 = Buffer.from('RIFFdeskdiveWAVE').toString('base64');
+    const vcSendRes = await fetch(`${baseUrl}/api/deskdive/voice-command`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader, Origin: baseUrl },
+      body: JSON.stringify({
+        audioBase64: wavB64,
+        mimeType: 'audio/wav',
+        conversationId: 'conv-existing-1',
+        model: 'gemini-2.5-pro',
+      }),
+    });
+    assert.equal(vcSendRes.status, 200);
+    const vcSendJson = await vcSendRes.json();
+    assert.equal(vcSendJson.ok, true);
+    assert.equal(vcSendJson.text, '帮我点开左下角终端');
+    assert.equal(vcSendJson.engine, 'antigravity-ls');
+    assert.equal(vcSendJson.dispatched, true);
+    assert.equal(vcSendJson.conversationId, 'conv-existing-1');
+
+    const sendCall = rpcLog.find((r) => r.method === 'conversations.send');
+    assert.ok(sendCall, 'Expected conversations.send RPC');
+    assert.equal(sendCall.params.conversationId, 'conv-existing-1');
+    assert.equal(sendCall.params.model, 'gemini-2.5-pro');
+    assert.ok(sendCall.params.prompt.includes('deskdive_mcp'));
+    assert.ok(sendCall.params.prompt.includes('帮我点开左下角终端'));
+
+    // 11. POST /api/deskdive/voice-command creates new conversation when conversationId is omitted
+    const vcCreateRes = await fetch(`${baseUrl}/api/deskdive/voice-command`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader, Origin: baseUrl },
+      body: JSON.stringify({ text: '圈出桌面上的设置按钮', projectId: 'p-demo' }),
+    });
+    assert.equal(vcCreateRes.status, 200);
+    const vcCreateJson = await vcCreateRes.json();
+    assert.equal(vcCreateJson.ok, true);
+    assert.equal(vcCreateJson.engine, 'text');
+    assert.equal(vcCreateJson.dispatched, true);
+    assert.equal(vcCreateJson.conversationId, 'conv-dd-created-1');
+
+    const createCall = rpcLog.find((r) => r.method === 'conversations.create');
+    assert.ok(createCall, 'Expected conversations.create RPC');
+    assert.equal(createCall.params.projectId, 'p-demo');
+    assert.ok(createCall.params.title.startsWith('DeskDive 语音控桌面: '));
+    assert.ok(createCall.params.prompt.includes('deskdive_mcp'));
+
+    // 12. Empty transcript returns dispatched: false without sending/creating
+    const countBeforeEmpty = rpcLog.filter((r) => r.method === 'conversations.send' || r.method === 'conversations.create').length;
+    nextTranscript = '   ';
+    const vcEmptyRes = await fetch(`${baseUrl}/api/deskdive/voice-command`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader, Origin: baseUrl },
+      body: JSON.stringify({ audioBase64: wavB64, mimeType: 'audio/wav' }),
+    });
+    assert.equal(vcEmptyRes.status, 200);
+    const vcEmptyJson = await vcEmptyRes.json();
+    assert.equal(vcEmptyJson.ok, true);
+    assert.equal(vcEmptyJson.text, '');
+    assert.equal(vcEmptyJson.dispatched, false);
+    const countAfterEmpty = rpcLog.filter((r) => r.method === 'conversations.send' || r.method === 'conversations.create').length;
+    assert.equal(countAfterEmpty, countBeforeEmpty);
+
+    // 13. Audit entries exist and never leak raw audio base64
+    const audits = app.securityStore.getAuditLog(30);
+    assert.ok(audits.some((a) => a.type === 'deskdive.annotate'));
+    assert.ok(audits.some((a) => a.type === 'deskdive.act'));
+    assert.ok(audits.some((a) => a.type === 'deskdive.stop'));
+    const voiceAudit = audits.find((a) => a.type === 'deskdive.voice_command');
+    assert.ok(voiceAudit);
+    assert.equal(voiceAudit.detail.includes(wavB64), false);
+  } finally {
+    if (bridgeWs && bridgeWs.readyState === WebSocket.OPEN) bridgeWs.close();
+    await app.close();
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});

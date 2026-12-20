@@ -99,7 +99,7 @@ test('PWA manifest, service worker, index.html, and PNG/SVG icons exist and are 
   assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 2);
 
   const swCode = fs.readFileSync(swPath, 'utf8');
-  assert.ok(swCode.includes('agy-nexus-shell-v17'), 'sw.js must use cache version agy-nexus-shell-v17');
+  assert.ok(swCode.includes('agy-nexus-shell-v18'), 'sw.js must use cache version agy-nexus-shell-v18');
   assert.ok(swCode.includes("cache: 'reload'"), 'sw.js must bypass browser HTTP disk cache during install');
   assert.ok(swCode.includes("'/api/'"), 'sw.js must bypass /api/ routes');
   assert.ok(swCode.includes("'/ws/'"), 'sw.js must bypass /ws/ routes');

@@ -139,6 +139,13 @@ export const api = {
   desktopControl: (payload) => request('/api/desktop/control', { method: 'POST', body: payload }),
   desktopWebrtcOffer: (payload) => request('/api/desktop/webrtc', { method: 'POST', body: { action: 'offer', ...payload } }),
   desktopWebrtcClose: () => request('/api/desktop/webrtc', { method: 'POST', body: { action: 'close' } }),
+
+  deskdiveStatus: () => request('/api/deskdive/status'),
+  deskdiveObserve: (payload = {}) => request('/api/deskdive/observe', { method: 'POST', body: payload }),
+  deskdiveAnnotate: (payload = {}) => request('/api/deskdive/annotate', { method: 'POST', body: payload }),
+  deskdiveAct: (payload = {}) => request('/api/deskdive/act', { method: 'POST', body: payload }),
+  deskdiveStop: (payload = {}) => request('/api/deskdive/stop', { method: 'POST', body: payload }),
+  deskdiveVoiceCommand: (payload = {}) => request('/api/deskdive/voice-command', { method: 'POST', body: payload }),
 };
 
 export function fileToBase64(file) {

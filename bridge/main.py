@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import signal
 import sys
 from pathlib import Path
@@ -20,6 +21,7 @@ from agy_bridge.antigravity_api import (
 )
 from agy_bridge.config import BridgeConfig, SingleInstanceLock, load_config
 from agy_bridge.conversation_stopper import ConversationStopper
+from agy_bridge.deskdive_service import DeskDiveService
 from agy_bridge.desktop_control import DesktopController
 from agy_bridge.fleet_orchestrator import FleetOrchestrator
 from agy_bridge.quota import QuotaService
@@ -31,7 +33,7 @@ from agy_bridge.runner import (
 )
 from agy_bridge.thought_translator import AsyncThoughtTranslator
 from agy_bridge.transcript_reader import ThoughtTranslationCache, TranscriptReader
-from agy_bridge.voice_stt import VoiceSttService
+from agy_bridge.voice_stt import DEFAULT_LOCAL_STT_PORT, LocalSttLoopbackServer, VoiceSttService
 from agy_bridge.workspace_files import WorkspaceFilesService
 
 
@@ -73,7 +75,11 @@ def build_runner(cfg: BridgeConfig) -> BridgeRunner:
         conv_client=conv_client,
         agent_api=agent_api,
     )
-    voice_stt = VoiceSttService()
+    voice_stt = VoiceSttService(
+        ls_address=cfg.ls_address,
+        csrf_token=cfg.csrf_token,
+    )
+    deskdive_service = DeskDiveService()
 
     dispatcher = BridgeDispatcher(
         conv_client=conv_client,
@@ -88,6 +94,7 @@ def build_runner(cfg: BridgeConfig) -> BridgeRunner:
         thought_translator=thought_translator,
         conversation_stopper=conversation_stopper,
         voice_stt=voice_stt,
+        deskdive_service=deskdive_service,
     )
     return BridgeRunner(cfg, dispatcher)
 
@@ -95,6 +102,22 @@ def build_runner(cfg: BridgeConfig) -> BridgeRunner:
 async def _run_async(cfg: BridgeConfig) -> None:
     runner = build_runner(cfg)
     loop = asyncio.get_running_loop()
+
+    local_stt_server: LocalSttLoopbackServer | None = None
+    stt_service = runner.dispatcher.voice_stt
+    raw_port = str(os.environ.get("AGY_LOCAL_STT_PORT", str(DEFAULT_LOCAL_STT_PORT))).strip()
+    try:
+        stt_port = int(raw_port)
+    except ValueError:
+        stt_port = DEFAULT_LOCAL_STT_PORT
+    if stt_service is not None and stt_port > 0:
+        try:
+            srv = LocalSttLoopbackServer(stt_service, port=stt_port)
+            srv.start()
+            local_stt_server = srv
+            LOGGER.info("Local STT loopback server listening on http://127.0.0.1:%d", srv.server_address[1])
+        except OSError as exc:
+            LOGGER.warning("Failed to bind local STT loopback server on 127.0.0.1:%d: %s", stt_port, exc)
 
     def _request_stop(*_args) -> None:
         LOGGER.info("Shutdown signal received, stopping AGY Nexus bridge...")
@@ -109,7 +132,13 @@ async def _run_async(cfg: BridgeConfig) -> None:
             except (ValueError, OSError):
                 pass
 
-    await runner.run_forever()
+    try:
+        await runner.run_forever()
+    finally:
+        if local_stt_server is not None:
+            local_stt_server.stop()
+        if runner.dispatcher.deskdive_service is not None:
+            await runner.dispatcher.deskdive_service.aclose()
 
 
 def main() -> int:

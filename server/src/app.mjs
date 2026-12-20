@@ -1108,6 +1108,189 @@ export function createApp({
       return replyJson(200, { ok: true, ...result });
     }
 
+    if (pathname === '/api/deskdive/status' && method === 'GET') {
+      const result = await hub.callBridge('deskdive.status', {}, { timeoutMs: 10_000 });
+      return replyJson(200, { ok: true, ...result });
+    }
+
+    if (pathname === '/api/deskdive/observe' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const result = await hub.callBridge('deskdive.observe', body || {}, { timeoutMs: 15_000 });
+      return replyJson(200, { ok: true, ...result });
+    }
+
+    if (pathname === '/api/deskdive/annotate' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const shapes = body?.shapes === undefined ? [] : body.shapes;
+      if (!Array.isArray(shapes)) {
+        return replyJson(400, { ok: false, code: 'INVALID_ARGUMENT', error: 'shapes 必须是数组' });
+      }
+      securityStore.recordAudit({ type: 'deskdive.annotate', ip, detail: `shapes=${shapes.length}` });
+      const rpcParams = {
+        shapes,
+        ...(body?.baseRevision !== undefined ? { baseRevision: body.baseRevision } : {}),
+      };
+      const result = await hub.callBridge('deskdive.annotate', rpcParams, { timeoutMs: 10_000 });
+      return replyJson(200, { ok: true, ...result });
+    }
+
+    if (pathname === '/api/deskdive/act' && method === 'POST') {
+      const body = await readJsonBody(req);
+      if (!hub.isDesktopUnlockedFor(session.jti)) {
+        return replyJson(403, {
+          ok: false,
+          error: '桌面触控未解锁或租约已过期',
+          code: 'DESKTOP_LOCKED',
+        });
+      }
+      securityStore.recordAudit({
+        type: 'deskdive.act',
+        ip,
+        detail: `action=${String(body?.action || '').slice(0, 24)}`,
+      });
+      const result = await hub.callBridge('deskdive.act', body || {}, { timeoutMs: 20_000 });
+      return replyJson(200, { ok: true, ...result });
+    }
+
+    if (pathname === '/api/deskdive/stop' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const clearAnnotations = body?.clearAnnotations !== false;
+      securityStore.recordAudit({
+        type: 'deskdive.stop',
+        ip,
+        detail: `clear=${clearAnnotations}`,
+      });
+      const result = await hub.callBridge(
+        'deskdive.stop',
+        { clearAnnotations },
+        { timeoutMs: 8_000 }
+      );
+      return replyJson(200, { ok: true, ...result });
+    }
+
+    if (pathname === '/api/deskdive/voice-command' && method === 'POST') {
+      const body = await readJsonBody(req, MAX_VOICE_AUDIO_JSON_BYTES);
+      let cleanText = '';
+      let engine = 'text';
+      let durationMs = 0;
+
+      if (typeof body?.text === 'string' && body.text.trim()) {
+        cleanText = body.text.trim();
+        engine = 'text';
+        durationMs = 0;
+      } else {
+        const cleanB64 = String(body?.audioBase64 || '')
+          .replace(/^data:[^;]+;base64,/i, '')
+          .replace(/\s+/g, '');
+        if (!cleanB64) {
+          return replyJson(400, {
+            ok: false,
+            error: '请提供语音或指令内容',
+            code: 'INVALID_ARGUMENT',
+          });
+        }
+        if (cleanB64.length > Math.ceil((MAX_VOICE_AUDIO_RAW_BYTES * 4) / 3) + 16) {
+          return replyJson(413, {
+            ok: false,
+            code: 'AUDIO_TOO_LARGE',
+            error: '单次录音大小超过 10MB 限制',
+          });
+        }
+        const mimeType =
+          typeof body?.mimeType === 'string' && body.mimeType.trim()
+            ? body.mimeType.trim()
+            : 'audio/wav';
+        const language =
+          typeof body?.language === 'string' && body.language.trim()
+            ? body.language.trim()
+            : 'zh';
+        const reqDurationMs = Number(body?.durationMs || 0);
+
+        let sttRes;
+        try {
+          sttRes = await hub.callBridge(
+            'voice.transcribe',
+            { audioBase64: cleanB64, mimeType, language, durationMs: reqDurationMs },
+            { timeoutMs: 35_000 }
+          );
+        } catch (err) {
+          const recoverable =
+            err?.code === 'BRIDGE_OFFLINE' ||
+            err?.code === 'METHOD_NOT_FOUND' ||
+            err?.code === 'VOICE_STT_UNAVAILABLE';
+          if (!recoverable) throw err;
+
+          const cloud = await transcribeWithCloudStt(
+            { audioBase64: cleanB64, mimeType, language, durationMs: reqDurationMs },
+            voiceAiStore.getEffectiveConfig(),
+            { fetchFn }
+          );
+          if (!cloud.ok) {
+            return replyJson(503, {
+              ok: false,
+              code: 'VOICE_STT_UNAVAILABLE',
+              error: cloud.error || '本地电脑语音识别暂不可用，请确认本地 Bridge 已更新在线或配置云端 STT',
+            });
+          }
+          sttRes = cloud;
+        }
+        cleanText = String(sttRes?.text || '').trim();
+        engine = String(sttRes?.engine || 'antigravity-ls');
+        durationMs = Number(sttRes?.durationMs ?? reqDurationMs) || 0;
+      }
+
+      if (!cleanText) {
+        return replyJson(200, { ok: true, text: '', engine, durationMs, dispatched: false });
+      }
+
+      const fullPrompt =
+        '[手机语音直控桌面 · 请直接使用 DeskDive (deskdive_mcp) 观察/画框标注或操作当前电脑桌面]\n' +
+        cleanText;
+      const modelOpt =
+        typeof body?.model === 'string' && body.model.trim() ? { model: body.model.trim() } : {};
+      let targetCid = '';
+
+      if (typeof body?.conversationId === 'string' && body.conversationId.trim()) {
+        targetCid = body.conversationId.trim();
+        const sendRes = await hub.callBridge(
+          'conversations.send',
+          { conversationId: targetCid, prompt: fullPrompt, ...modelOpt },
+          { timeoutMs: 35_000 }
+        );
+        hub.trackRemoteTask(targetCid, {
+          title: sendRes?.conversation?.title || `DeskDive 语音控桌面: ${cleanText.slice(0, 24)}`,
+        });
+      } else {
+        const targetProjectId = typeof body?.projectId === 'string' ? body.projectId : '';
+        const title = 'DeskDive 语音控桌面: ' + cleanText.slice(0, 24);
+        const createRes = await hub.callBridge(
+          'conversations.create',
+          { projectId: targetProjectId, title, prompt: fullPrompt, ...modelOpt },
+          { timeoutMs: 30_000 }
+        );
+        targetCid = String(createRes?.conversation?.id || '');
+        if (targetCid) {
+          hub.trackRemoteTask(targetCid, {
+            title: createRes?.conversation?.title || title,
+          });
+        }
+      }
+
+      securityStore.recordAudit({
+        type: 'deskdive.voice_command',
+        ip,
+        detail: `len=${cleanText.length} engine=${engine}`,
+      });
+      return replyJson(200, {
+        ok: true,
+        text: cleanText,
+        engine,
+        durationMs,
+        dispatched: true,
+        conversationId: targetCid,
+      });
+    }
+
     return replyJson(404, { ok: false, error: 'Not Found' });
   }
 

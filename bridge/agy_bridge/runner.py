@@ -26,6 +26,7 @@ from agy_bridge.antigravity_api import (
 )
 from agy_bridge.config import BridgeConfig
 from agy_bridge.conversation_stopper import ConversationStopper
+from agy_bridge.deskdive_service import DeskDiveService
 from agy_bridge.desktop_control import DesktopController
 from agy_bridge.webrtc_p2p import DesktopWebRtcManager
 from agy_bridge.fleet_orchestrator import FleetOrchestrator
@@ -47,6 +48,7 @@ BRIDGE_CAPABILITIES: list[str] = [
     "files",
     "quota",
     "voice",
+    "deskdive",
 ]
 
 BACKOFF_SCHEDULE_SEC: tuple[float, ...] = (1.0, 2.0, 5.0, 10.0)
@@ -112,6 +114,7 @@ class BridgeDispatcher:
         thought_translator: AsyncThoughtTranslator | None = None,
         conversation_stopper: ConversationStopper | None = None,
         voice_stt: VoiceSttService | None = None,
+        deskdive_service: DeskDiveService | None = None,
         now_monotonic: Callable[[], float] | None = None,
     ) -> None:
         self.conv_client = conv_client
@@ -125,6 +128,7 @@ class BridgeDispatcher:
         self.hostname = hostname
         self.thought_translator = thought_translator
         self.voice_stt = voice_stt
+        self.deskdive_service = deskdive_service
         self._now_monotonic = now_monotonic or time.monotonic
         self._started_at = self._now_monotonic()
 
@@ -174,6 +178,11 @@ class BridgeDispatcher:
             "watch.set": self._rpc_watch_set,
             "desktop.stream": self._rpc_desktop_stream,
             "voice.transcribe": self._rpc_voice_transcribe,
+            "deskdive.status": self._rpc_deskdive_status,
+            "deskdive.observe": self._rpc_deskdive_observe,
+            "deskdive.annotate": self._rpc_deskdive_annotate,
+            "deskdive.act": self._rpc_deskdive_act,
+            "deskdive.stop": self._rpc_deskdive_stop,
         }
 
     def trigger_desktop_burst(self, duration_sec: float = 0.6) -> None:
@@ -212,6 +221,12 @@ class BridgeDispatcher:
             self.desktop_controller.reset_stream_reference()
         if hasattr(self.desktop_controller, "disarm"):
             self.desktop_controller.disarm()
+        if self.deskdive_service is not None:
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(self.deskdive_service.emergency_cleanup())
+            except RuntimeError:
+                pass
 
     async def handle_rpc(
         self,
@@ -709,6 +724,61 @@ class BridgeDispatcher:
             duration_ms=int(params.get("durationMs") or 0),
         )
 
+    async def _rpc_deskdive_status(self, _params: dict[str, Any]) -> dict[str, Any]:
+        if self.deskdive_service is None:
+            return {"available": False, "state": "unavailable", "error": "DeskDive service not configured"}
+        return await self.deskdive_service.status()
+
+    async def _rpc_deskdive_observe(self, params: dict[str, Any]) -> dict[str, Any]:
+        if self.deskdive_service is None:
+            raise AntigravityError("DESKDIVE_UNAVAILABLE", "DeskDive service not configured", status=503)
+        since_raw = params.get("sinceObservationId")
+        since_obs = (
+            int(since_raw)
+            if since_raw is not None and not isinstance(since_raw, bool)
+            else None
+        )
+        return await self.deskdive_service.observe(
+            max_size=params.get("maxSize"),
+            monitor_id=str(params.get("monitorId")).strip() if params.get("monitorId") else None,
+            roi=params.get("roi") if isinstance(params.get("roi"), dict) else None,
+            since_observation_id=since_obs,
+        )
+
+    async def _rpc_deskdive_annotate(self, params: dict[str, Any]) -> dict[str, Any]:
+        if self.deskdive_service is None:
+            raise AntigravityError("DESKDIVE_UNAVAILABLE", "DeskDive service not configured", status=503)
+        base_raw = params.get("baseRevision")
+        base_rev = (
+            int(base_raw)
+            if base_raw is not None and not isinstance(base_raw, bool)
+            else None
+        )
+        return await self.deskdive_service.annotate(
+            shapes=params.get("shapes"),  # type: ignore[arg-type]
+            base_revision=base_rev,
+        )
+
+    async def _rpc_deskdive_act(self, params: dict[str, Any]) -> dict[str, Any]:
+        if not self.desktop_controller.is_armed:
+            raise AntigravityError("DESKTOP_LOCKED", "Desktop control is locked; unlock lease first", status=403)
+        if self.deskdive_service is None:
+            raise AntigravityError("DESKDIVE_UNAVAILABLE", "DeskDive service not configured", status=503)
+        res = await self.deskdive_service.act(
+            action=params.get("action") if isinstance(params.get("action"), dict) else None,
+            update=params.get("update") if isinstance(params.get("update"), dict) else None,
+            envelope=params.get("envelope") if isinstance(params.get("envelope"), dict) else None,
+        )
+        self.trigger_desktop_burst(0.8)
+        return res
+
+    async def _rpc_deskdive_stop(self, params: dict[str, Any]) -> dict[str, Any]:
+        if self.deskdive_service is None:
+            return {"ok": True, "available": False, "state": "unavailable"}
+        return await self.deskdive_service.stop(
+            clear_annotations=bool(params.get("clearAnnotations", True)),
+        )
+
 
 class BridgeRunner:
     """Persistent outbound WSS tunnel manager with exponential backoff and push loops."""
@@ -907,8 +977,8 @@ class BridgeRunner:
                     req_id = str(msg.get("id") or "")
                     method = str(msg.get("method") or "")
                     params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-                    if method in ("desktop.arm", "desktop.control"):
-                        # Fast-path desktop arm/input inline without waiting on RPC semaphore or worker queue
+                    if method in ("desktop.arm", "desktop.control", "deskdive.stop"):
+                        # Fast-path desktop arm/input/emergency stop inline without waiting on RPC semaphore or worker queue
                         res = await self.dispatcher.handle_rpc(req_id, method, params)
                         if req_id and not req_id.startswith("auto-"):
                             try:

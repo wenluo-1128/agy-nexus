@@ -20,6 +20,10 @@ const AUDIT_LABELS = {
   'conversation.create': '发起新会话',
   'conversation.delete': '删除会话',
   'fleet.launch': '发射多智能体军团',
+  'deskdive.annotate': 'DeskDive 屏幕标注',
+  'deskdive.act': 'DeskDive 桌面动作',
+  'deskdive.stop': 'DeskDive 紧急停止',
+  'deskdive.voice_command': 'DeskDive 语音直控',
 };
 
 function formatQuotaLabel(q) {
@@ -375,6 +379,10 @@ export function openSettingsDrawer({ store, actions }) {
             text: voiceConfigured ? '已就绪' : '未配置 API Key',
           })
         ),
+        el('div', {
+          className: 'muted-sm',
+          text: '语音转文字默认调用本电脑反重力内置语音识别（免配置、不写入电脑输入框；离线自动兜底本地 Whisper）。下方 API Key 仅用于可选的 AI 文本润色增强。',
+        }),
         el(
           'div',
           { className: 'row-between' },

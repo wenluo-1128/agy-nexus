@@ -144,11 +144,21 @@ Server -> Client messages:
 - `POST /api/files/upload` -> upload file/image from phone to project workspace (28MB JSON body cap to leave headroom for 32MB bridge WS envelope; all other JSON endpoints capped at 256KB)
 
 ### Voice STT, AI Polish & Notifications (Authenticated)
-- `POST /api/voice/transcribe` -> `{ audioBase64, mimeType?, language?, durationMs? }` (up to 10MB raw audio / 16MB JSON) -> relays via Bridge RPC `voice.transcribe` (`faster-whisper` local `base` `int8` free transcription, with optional cloud Whisper fallback when configured) -> `{ ok, text, durationMs, engine }`
+- `POST /api/voice/transcribe` -> `{ audioBase64, mimeType?, language?, durationMs? }` (up to 10MB raw audio / 16MB JSON) -> relays via Bridge RPC `voice.transcribe` (prefers local Antigravity LS `StreamAudioTranscription` loopback API without touching PC input box, automatically falls back to local `faster-whisper` `base` `int8`, with optional cloud Whisper fallback when configured) -> `{ ok, text, durationMs, engine }`
 - `GET  /api/voice/config` -> `{ ok, configured, source: "store"|"env"|"none", enabled, autoPolish, baseUrl, model, apiKeyMasked }` (never returns plaintext API key)
 - `POST /api/voice/config` -> `{ baseUrl?, model?, apiKey?, clearApiKey?, enabled?, autoPolish? }` -> saves AES-256-GCM encrypted config and returns masked status
 - `POST /api/voice/polish` -> `{ text, context? }` -> `{ ok, configured, polished, text, originalText?, model?, reason?, error? }` (graceful passthrough when API key is not configured)
 - `GET  /api/notifications/pending?sinceSeq=<n>` -> `{ ok, latestSeq, activeRemoteTasksCount, events: [...] }`
+
+### DeskDive Control & Direct Voice-to-Computer (Authenticated)
+- Bridge capabilities include `"deskdive"` and RPC handlers: `deskdive.status`, `deskdive.observe`, `deskdive.annotate`, `deskdive.act` (requires active `desktop.arm` lease), `deskdive.stop` (lease-free emergency fast-lane).
+- Local Bridge also exposes an optional loopback-only OpenAI-compatible STT server at `http://127.0.0.1:18791/v1/audio/transcriptions` (`AGY_LOCAL_STT_PORT`, `0` disables) for local tools such as DeskDive.
+- `GET  /api/deskdive/status` -> `{ ok, available, state, sessionId?, observationId?, sceneRevision?, envelope? }`
+- `POST /api/deskdive/observe` -> `{ maxSize?: [w, h], monitorId?, roi?, sinceObservationId? }` -> HUD-free capture & envelope
+- `POST /api/deskdive/annotate` -> `{ shapes: [...], baseRevision? }` -> click-through HUD overlay annotations (allowed while locked; `shapes: []` clears)
+- `POST /api/deskdive/act` -> `{ action?, update?, envelope? }` -> requires active desktop lease bound to caller `jti` (`403 DESKTOP_LOCKED` otherwise)
+- `POST /api/deskdive/stop` -> `{ clearAnnotations?: boolean }` -> lease-free emergency stop & canvas clear
+- `POST /api/deskdive/voice-command` -> `{ audioBase64?, mimeType?, language?, durationMs?, text?, conversationId?, projectId?, model? }` (16MB JSON cap) -> transcribes via Antigravity LS STT (fallback Whisper), returns transcript `{ ok, text, engine, durationMs, dispatched, conversationId }` and immediately dispatches DeskDive-prefixed command to Antigravity without manual input-box confirmation.
 
 ### Android Native JS Bridge (`window.AgyNative`, v1.4.1)
 - `startVoiceInput()` / `stopVoiceInput()` / `cancelVoiceInput()` -> pure silent `AudioRecord` (16kHz 16-bit mono WAV, 25fps real RMS metered via `window.__agyVoiceRms(level)`, zero `RecognizerIntent` popup dialog)

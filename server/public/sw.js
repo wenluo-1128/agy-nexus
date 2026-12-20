@@ -1,4 +1,4 @@
-const CACHE_NAME = 'agy-nexus-shell-v17';
+const CACHE_NAME = 'agy-nexus-shell-v18';
 const SHELL_ASSETS = [
   '/',
   '/index.html',

@@ -640,6 +640,359 @@ const desktopP2pClient = (() => {
   };
 })();
 
+function encodeMonitorPcmToWavBase64(chunks, inputSampleRate, targetRate = 16000) {
+  let totalLen = 0;
+  for (let i = 0; i < chunks.length; i += 1) totalLen += chunks[i].length;
+  if (!totalLen) return '';
+
+  const merged = new Float32Array(totalLen);
+  let offset = 0;
+  for (let i = 0; i < chunks.length; i += 1) {
+    merged.set(chunks[i], offset);
+    offset += chunks[i].length;
+  }
+
+  const ratio = Math.max(1, (Number(inputSampleRate) || targetRate) / targetRate);
+  const outLen = Math.max(1, Math.floor(totalLen / ratio));
+  const buf = new ArrayBuffer(44 + outLen * 2);
+  const view = new DataView(buf);
+
+  const writeStr = (pos, str) => {
+    for (let i = 0; i < str.length; i += 1) view.setUint8(pos + i, str.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + outLen * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, targetRate, true);
+  view.setUint32(28, targetRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, outLen * 2, true);
+
+  for (let i = 0; i < outLen; i += 1) {
+    const srcPos = i * ratio;
+    const i0 = Math.min(totalLen - 1, Math.floor(srcPos));
+    const i1 = Math.min(totalLen - 1, i0 + 1);
+    const frac = srcPos - i0;
+    const sample = merged[i0] + (merged[i1] - merged[i0]) * frac;
+    const clamped = Math.max(-1, Math.min(1, sample));
+    view.setInt16(44 + i * 2, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
+  }
+
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  const CHUNK = 8192;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(bin);
+}
+
+function formatMonitorVoiceEngine(engine) {
+  const e = String(engine || '').toLowerCase();
+  if (e === 'antigravity-ls') return '反重力识别';
+  if (e === 'cloud-whisper') return '云端 Whisper';
+  if (e.includes('whisper')) return '本地 Whisper';
+  return '语音识别';
+}
+
+// Shared DeskDive direct voice-command controller (shared by Monitor toolbar and PiP bar)
+const deskdiveVoiceBus = (() => {
+  let state = 'idle'; // 'idle' | 'listening' | 'processing'
+  let mode = 'none'; // 'native' | 'web-pcm' | 'none'
+  let startedAt = 0;
+  let webRec = null;
+  let finalizeTimer = null;
+  let bannerTimer = null;
+  let banner = { visible: false, kind: 'info', text: '' };
+  let activeToken = 0;
+  let latestCtx = { store: null, actions: null };
+  const listeners = new Set();
+
+  function notify() {
+    const snap = { state, banner: { ...banner } };
+    for (const fn of listeners) {
+      try {
+        fn(snap);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function showBanner(kind, text, autoHideMs = 0) {
+    if (bannerTimer) {
+      clearTimeout(bannerTimer);
+      bannerTimer = null;
+    }
+    banner = { visible: Boolean(text), kind, text: String(text || '') };
+    notify();
+    if (autoHideMs > 0) {
+      bannerTimer = setTimeout(() => {
+        bannerTimer = null;
+        if (state === 'idle') {
+          banner = { visible: false, kind: 'info', text: '' };
+          notify();
+        }
+      }, autoHideMs);
+    }
+  }
+
+  function clearNativeOverride() {
+    if (typeof window !== 'undefined' && window.__agyActiveVoiceOverride?.__owner === 'deskdive-monitor') {
+      window.__agyActiveVoiceOverride = null;
+    }
+  }
+
+  function teardownWebRec() {
+    const rec = webRec;
+    webRec = null;
+    if (!rec) return null;
+    try {
+      rec.processor?.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      rec.source?.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      rec.stream?.getTracks?.().forEach((t) => t.stop());
+    } catch {
+      // ignore
+    }
+    try {
+      rec.audioCtx?.close?.().catch?.(() => {});
+    } catch {
+      // ignore
+    }
+    return rec;
+  }
+
+  function resetIdle() {
+    if (finalizeTimer) {
+      clearTimeout(finalizeTimer);
+      finalizeTimer = null;
+    }
+    teardownWebRec();
+    clearNativeOverride();
+    state = 'idle';
+    mode = 'none';
+    notify();
+  }
+
+  async function submitAudio(audioBase64, mimeType, durationMs, token) {
+    if (!audioBase64) {
+      if (token === activeToken) {
+        resetIdle();
+        showBanner('error', '未采集到有效语音，请靠近麦克风重试', 2600);
+      }
+      return;
+    }
+    state = 'processing';
+    showBanner('processing', '识别中…');
+    try {
+      const st = latestCtx.store?.getState?.() || {};
+      const conv = st.activeConversation?.conversation;
+      const res = await api.deskdiveVoiceCommand({
+        audioBase64,
+        mimeType: mimeType || 'audio/wav',
+        language: 'zh',
+        durationMs: Number(durationMs) || 0,
+        conversationId: st.activeConversationId || '',
+        projectId: conv?.projectId || st.filterProjectId || st.projects?.[0]?.id || '',
+        model: st.composerModel || undefined,
+      });
+      if (token !== activeToken) return;
+      const text = String(res?.text || '').trim();
+      resetIdle();
+      if (!text || res?.dispatched === false) {
+        showBanner('error', '没有听清刚才的内容，请再试一次', 2600);
+        return;
+      }
+      triggerHaptic();
+      const eng = formatMonitorVoiceEngine(res?.engine);
+      const short = text.length > 26 ? `${text.slice(0, 26)}…` : text;
+      const msg = `${eng}：「${short}」→ 已直传执行`;
+      showBanner('success', msg, 4200);
+      showToast(msg, { type: 'success', duration: 2800 });
+      latestCtx.actions?.refreshConversations?.();
+    } catch (err) {
+      if (token !== activeToken) return;
+      resetIdle();
+      const errMsg = err?.message || '语音控桌面发送失败';
+      showBanner('error', errMsg, 3600);
+      showToast(errMsg, { type: 'error', duration: 3000 });
+    }
+  }
+
+  async function startWebPcm(token) {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) {
+      stream.getTracks().forEach((t) => t.stop());
+      throw new Error('当前浏览器不支持录音');
+    }
+    const audioCtx = new AudioCtx();
+    if (audioCtx.state === 'suspended') {
+      await audioCtx.resume().catch(() => {});
+    }
+    const source = audioCtx.createMediaStreamSource(stream);
+    const processor = audioCtx.createScriptProcessor(2048, 1, 1);
+    const silentGain = audioCtx.createGain();
+    silentGain.gain.value = 0;
+    const chunks = [];
+    processor.onaudioprocess = (ev) => {
+      if (token !== activeToken || state !== 'listening') return;
+      const ch = ev.inputBuffer.getChannelData(0);
+      if (ch && ch.length) chunks.push(new Float32Array(ch));
+    };
+    source.connect(processor);
+    processor.connect(silentGain);
+    silentGain.connect(audioCtx.destination);
+    webRec = { stream, audioCtx, source, processor, chunks, sampleRate: audioCtx.sampleRate || 48000 };
+    mode = 'web-pcm';
+    state = 'listening';
+    startedAt = Date.now();
+    showBanner('listening', '正在聆听… 再次点击立即直控电脑');
+  }
+
+  function stop() {
+    if (state !== 'listening') return;
+    const token = activeToken;
+    const durationMs = Math.max(0, Date.now() - startedAt);
+    state = 'processing';
+    showBanner('processing', '识别中…');
+    if (mode === 'native') {
+      try {
+        window.AgyNative?.stopVoiceInput?.();
+      } catch {
+        // ignore
+      }
+      finalizeTimer = setTimeout(() => {
+        if (token === activeToken && state === 'processing') {
+          resetIdle();
+          showBanner('error', '语音处理超时，请重试', 2800);
+        }
+      }, 15_000);
+    } else if (mode === 'web-pcm') {
+      const rec = teardownWebRec();
+      const wavB64 = rec ? encodeMonitorPcmToWavBase64(rec.chunks, rec.sampleRate, 16000) : '';
+      submitAudio(wavB64, 'audio/wav', durationMs, token);
+    }
+  }
+
+  function toggle({ store, actions }) {
+    latestCtx = { store, actions };
+    if (state === 'processing') return;
+    if (state === 'listening') {
+      stop();
+      return;
+    }
+
+    const token = ++activeToken;
+    if (typeof window !== 'undefined' && window.AgyNative && typeof window.AgyNative.startVoiceInput === 'function') {
+      mode = 'native';
+      state = 'listening';
+      startedAt = Date.now();
+      window.__agyActiveVoiceOverride = {
+        __owner: 'deskdive-monitor',
+        onState: (s) => {
+          if (token !== activeToken) return;
+          if (String(s) === 'recognizing') {
+            state = 'processing';
+            showBanner('processing', '识别中…');
+          } else if (String(s) === 'idle' && state === 'listening') {
+            resetIdle();
+          }
+        },
+        onRms: () => {},
+        onAudioReady: async (mimeType = 'audio/wav', durationMs = 0) => {
+          if (token !== activeToken) return;
+          if (finalizeTimer) {
+            clearTimeout(finalizeTimer);
+            finalizeTimer = null;
+          }
+          let audioB64 = '';
+          try {
+            audioB64 = String(window.AgyNative?.consumeLastVoiceAudioBase64?.() || '');
+          } catch {
+            audioB64 = '';
+          }
+          await submitAudio(audioB64, mimeType, durationMs, token);
+        },
+        onError: (msg) => {
+          if (token !== activeToken) return;
+          resetIdle();
+          if (msg) showBanner('error', String(msg), 3000);
+        },
+      };
+      showBanner('listening', '正在聆听… 再次点击立即直控电脑');
+      try {
+        window.AgyNative.startVoiceInput();
+      } catch {
+        resetIdle();
+        showBanner('error', '无法调起手机麦克风，请检查录音权限', 3000);
+      }
+      return;
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function') {
+      startWebPcm(token).catch((err) => {
+        if (token !== activeToken) return;
+        resetIdle();
+        const msg = err?.name === 'NotAllowedError' ? '请允许浏览器使用麦克风权限' : err?.message || '无法启动麦克风';
+        showBanner('error', msg, 3000);
+      });
+      return;
+    }
+
+    showBanner('error', '当前环境不支持麦克风录音', 2800);
+  }
+
+  function cancelIfActive() {
+    if (state === 'idle' && !window.__agyActiveVoiceOverride) return;
+    activeToken += 1;
+    if (mode === 'native') {
+      try {
+        window.AgyNative?.cancelVoiceInput?.();
+      } catch {
+        // ignore
+      }
+    }
+    resetIdle();
+  }
+
+  function subscribe(fn) {
+    listeners.add(fn);
+    fn({ state, banner: { ...banner } });
+    return () => listeners.delete(fn);
+  }
+
+  return { toggle, cancelIfActive, subscribe };
+})();
+
+function formatDeskDiveChipMeta(status) {
+  if (!status || status.unavailable || status.connected === false) {
+    return { text: '未连接', cls: 'deskdive-status-chip is-offline' };
+  }
+  const s = String(status.state || '').toLowerCase();
+  if (s === 'terminated' || s === 'stopped' || status.terminated) {
+    return { text: '已急停', cls: 'deskdive-status-chip is-danger' };
+  }
+  if (s === 'paused' || status.paused) {
+    return { text: '物理暂停', cls: 'deskdive-status-chip is-warn' };
+  }
+  return { text: 'DeskDive 就绪', cls: 'deskdive-status-chip is-ready' };
+}
+
 function formatLeaseRemaining(expiresAt) {
   if (!expiresAt) return '触控已解锁 · 10分钟内有效';
   const ts = typeof expiresAt === 'number' ? expiresAt : Date.parse(expiresAt);
@@ -657,7 +1010,7 @@ export function createMonitorView({ store, actions }) {
   root.appendChild(container);
 
   const local = {
-    controlMode: 'direct', // 'direct' | 'trackpad'
+    controlMode: 'direct', // 'direct' | 'trackpad' | 'annotate'
     tapAction: 'click', // 'click' | 'dblclick' | 'rclick'
     cursorX: 0.5,
     cursorY: 0.5,
@@ -675,6 +1028,10 @@ export function createMonitorView({ store, actions }) {
     panX: 0,
     panY: 0,
     prevStreamPreset: null,
+    deskdiveStatus: null,
+    deskdiveBusy: false,
+    deskdiveStatusFetchedAt: 0,
+    wasMonitorActive: false,
   };
 
   const imgEl = el('canvas', {
@@ -705,8 +1062,14 @@ export function createMonitorView({ store, actions }) {
     className: 'monitor-cursor-dot',
     style: { left: '50%', top: '50%', display: 'none' },
   });
+  const voiceBannerEl = el('div', {
+    className: 'monitor-voice-banner',
+    style: { display: 'none' },
+    role: 'status',
+    'aria-live': 'polite',
+  });
 
-  const viewport = el('div', { className: 'monitor-viewport' }, videoEl, imgEl, emptyOverlay, cursorDot);
+  const viewport = el('div', { className: 'monitor-viewport' }, videoEl, imgEl, emptyOverlay, cursorDot, voiceBannerEl);
 
   function getActiveMonitorMedia() {
     if (desktopP2pClient.isConnected() && videoEl.style.display !== 'none' && videoEl.videoWidth > 0) {
@@ -833,10 +1196,10 @@ export function createMonitorView({ store, actions }) {
     panDragged = false;
     pinchActive = false;
 
-    if (!st.monitorUnlocked) {
+    if (!st.monitorUnlocked && local.controlMode !== 'annotate') {
       return;
     }
-    if (local.controlMode !== 'direct') return;
+    if (local.controlMode !== 'direct' && local.controlMode !== 'annotate') return;
 
     const coords = computeNormalizedCoords(viewport, getActiveMonitorMedia(), ev.clientX, ev.clientY);
     if (!coords) return;
@@ -853,7 +1216,7 @@ export function createMonitorView({ store, actions }) {
     longPressed = false;
     clearTimeout(pressTimer);
     // Touch long-press emits right-click; desktop mice have an actual right button
-    if (!isMouse) {
+    if (!isMouse && local.controlMode === 'direct') {
       pressTimer = setTimeout(() => {
         if (panDragged || pinchActive) return;
         longPressed = true;
@@ -924,6 +1287,14 @@ export function createMonitorView({ store, actions }) {
     if (wasPinch || activePointers.size > 0 || panDragged || longPressed) return;
 
     const st = store.getState();
+    if (local.controlMode === 'annotate') {
+      const coords = computeNormalizedCoords(viewport, getActiveMonitorMedia(), ev.clientX, ev.clientY);
+      if (!coords) return;
+      spawnRipple(coords.relPxX, coords.relPxY);
+      triggerHaptic();
+      sendDeskDiveAnnotateAt(coords.x, coords.y);
+      return;
+    }
     if (!st.monitorUnlocked) {
       if (Math.hypot(ev.clientX - downX, ev.clientY - downY) <= 10) {
         showToast(
@@ -982,6 +1353,146 @@ export function createMonitorView({ store, actions }) {
   const modeGroup = el('div', { className: 'seg-group', style: { display: 'none' } });
   const tapTypeGroup = el('div', { className: 'seg-group', style: { display: 'none' } });
   const screenGroup = el('div', { className: 'seg-group', style: { display: 'none' } });
+
+  const deskdiveChip = el('span', { className: 'deskdive-status-chip is-offline', text: '未连接' });
+  const annotateToggleBtn = el('button', {
+    type: 'button',
+    className: 'btn btn-secondary btn-sm',
+    title: '点按桌面画面直接在电脑上画红圈提示（不移动鼠标）',
+    text: '标注',
+    onClick: () => {
+      local.controlMode = local.controlMode === 'annotate' ? 'direct' : 'annotate';
+      triggerHaptic();
+      showToast(
+        local.controlMode === 'annotate'
+          ? '标注模式已开启：轻点画面直接在电脑屏幕画圈'
+          : '已退出标注模式',
+        { duration: 1800 }
+      );
+      render(store.getState());
+    },
+  });
+  const clearAnnotateBtn = el('button', {
+    type: 'button',
+    className: 'btn btn-secondary btn-sm',
+    title: '清除电脑屏幕上的 HUD 标注',
+    text: '清标注',
+    onClick: async () => {
+      if (local.deskdiveBusy) return;
+      local.deskdiveBusy = true;
+      clearAnnotateBtn.disabled = true;
+      try {
+        await api.deskdiveAnnotate({ shapes: [] });
+        triggerHaptic();
+        showToast('已清除屏幕标注', { type: 'success', duration: 1400 });
+      } catch (err) {
+        showToast(err?.message || '清除标注失败', { type: 'error' });
+      } finally {
+        local.deskdiveBusy = false;
+        clearAnnotateBtn.disabled = false;
+      }
+    },
+  });
+  const deskdiveStopBtn = el('button', {
+    type: 'button',
+    className: 'btn btn-danger-soft btn-sm is-danger',
+    title: '紧急停止 DeskDive 操作并清除标注',
+    text: '急停',
+    onClick: async () => {
+      if (local.deskdiveBusy) return;
+      local.deskdiveBusy = true;
+      deskdiveStopBtn.disabled = true;
+      try {
+        await api.deskdiveStop({ clearAnnotations: true });
+        triggerHaptic();
+        local.deskdiveStatus = { ...(local.deskdiveStatus || {}), state: 'stopped', connected: true };
+        showToast('已触发 DeskDive 急停并清标注', { type: 'success', duration: 2200 });
+        render(store.getState());
+      } catch (err) {
+        showToast(err?.message || '急停指令失败', { type: 'error' });
+      } finally {
+        local.deskdiveBusy = false;
+        deskdiveStopBtn.disabled = false;
+      }
+    },
+  });
+  const deskdiveVoiceIcon = createIcon('mic', 14);
+  const deskdiveVoiceText = el('span', { text: '语音控桌面' });
+  const deskdiveVoiceBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'btn btn-secondary btn-sm deskdive-voice-pill',
+      title: '语音控桌面：说完免确认直接驱动 DeskDive',
+      'aria-label': '语音控桌面',
+      onClick: () => deskdiveVoiceBus.toggle({ store, actions }),
+    },
+    deskdiveVoiceIcon,
+    deskdiveVoiceText
+  );
+  const deskdiveGroup = el(
+    'div',
+    { className: 'deskdive-toolbar-group' },
+    deskdiveChip,
+    annotateToggleBtn,
+    clearAnnotateBtn,
+    deskdiveStopBtn,
+    deskdiveVoiceBtn
+  );
+
+  async function refreshDeskDiveStatusQuietly(force = false) {
+    const now = Date.now();
+    if (!force && now - local.deskdiveStatusFetchedAt < 10_000) return;
+    local.deskdiveStatusFetchedAt = now;
+    try {
+      const res = await api.deskdiveStatus();
+      local.deskdiveStatus = res || { unavailable: true };
+    } catch {
+      local.deskdiveStatus = { unavailable: true };
+    }
+    const meta = formatDeskDiveChipMeta(local.deskdiveStatus);
+    deskdiveChip.className = meta.cls;
+    deskdiveChip.textContent = meta.text;
+  }
+
+  async function sendDeskDiveAnnotateAt(x, y) {
+    try {
+      await api.deskdiveAnnotate({
+        shapes: [
+          { circle: { center: { x, y }, radius_px: 36 } },
+          { label: { at: { x, y: Math.max(0.02, y - 0.05) }, text: '看这里' } },
+        ],
+      });
+      showToast('已在电脑屏幕画圈标注', { type: 'success', duration: 1200 });
+    } catch (err) {
+      showToast(err?.message || '标注失败', { type: 'error' });
+    }
+  }
+
+  deskdiveVoiceBus.subscribe(({ state: vState, banner }) => {
+    const isListening = vState === 'listening';
+    const isProcessing = vState === 'processing';
+    deskdiveVoiceBtn.disabled = isProcessing;
+    deskdiveVoiceBtn.className = isListening
+      ? 'btn btn-danger btn-sm deskdive-voice-pill is-recording'
+      : isProcessing
+      ? 'btn btn-secondary btn-sm deskdive-voice-pill is-processing'
+      : 'btn btn-secondary btn-sm deskdive-voice-pill';
+    deskdiveVoiceText.textContent = isListening
+      ? '说完点停'
+      : isProcessing
+      ? '识别中…'
+      : '语音控桌面';
+
+    if (banner?.visible && banner.text) {
+      voiceBannerEl.style.display = 'inline-flex';
+      voiceBannerEl.className = `monitor-voice-banner is-${banner.kind || 'info'}`;
+      voiceBannerEl.textContent = banner.text;
+    } else {
+      voiceBannerEl.style.display = 'none';
+      voiceBannerEl.textContent = '';
+    }
+  });
 
   async function selectMonitorScreen(screenId, label = '') {
     const nextId = String(screenId || '0');
@@ -1477,7 +1988,7 @@ export function createMonitorView({ store, actions }) {
     'div',
     { className: 'monitor-toolbar' },
     el('div', { className: 'monitor-group' }, lockBtn, leaseLabel, screenGroup, modeGroup, tapTypeGroup),
-    el('div', { className: 'monitor-group' }, popoverWrap, fsEnterBtn)
+    el('div', { className: 'monitor-group' }, deskdiveGroup, popoverWrap, fsEnterBtn)
   );
 
   const stageCard = el(
@@ -1694,11 +2205,24 @@ export function createMonitorView({ store, actions }) {
 
   function render(state) {
     desktopP2pClient.ensureActive({ store, actions });
+    const monitorActive = state.activeTab === 'monitor';
+    if (monitorActive && !local.wasMonitorActive) {
+      local.wasMonitorActive = true;
+      refreshDeskDiveStatusQuietly(true);
+    } else if (!monitorActive && local.wasMonitorActive) {
+      local.wasMonitorActive = false;
+      deskdiveVoiceBus.cancelIfActive();
+    }
     if (local.isFullscreen && state.activeTab !== 'monitor') {
       exitFullscreen();
       return;
     }
     const unlocked = Boolean(state.monitorUnlocked);
+    const chipMeta = formatDeskDiveChipMeta(local.deskdiveStatus);
+    deskdiveChip.className = chipMeta.cls;
+    deskdiveChip.textContent = chipMeta.text;
+    annotateToggleBtn.className =
+      local.controlMode === 'annotate' ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm';
 
     // Blit latest composited desktop canvas (and ingest initial snapshot if present)
     const frame = actions.getLatestDesktopFrame?.() || null;
@@ -1738,7 +2262,10 @@ export function createMonitorView({ store, actions }) {
     };
 
     // Fullscreen HUD & quick expand FAB sync
-    viewport.classList.toggle('is-unlocked', unlocked && local.controlMode === 'direct');
+    viewport.classList.toggle(
+      'is-unlocked',
+      (unlocked && local.controlMode === 'direct') || local.controlMode === 'annotate'
+    );
     viewportExpandBtn.style.display =
       !local.isFullscreen && (desktopP2pClient.isConnected() || desktopCompositor.isReady())
         ? 'inline-flex'
@@ -1849,6 +2376,7 @@ export function createMonitorView({ store, actions }) {
       for (const mode of [
         { id: 'direct', label: '直触' },
         { id: 'trackpad', label: '触控板' },
+        { id: 'annotate', label: '标注' },
       ]) {
         modeGroup.appendChild(
           el('button', {
@@ -1991,6 +2519,31 @@ export function createPipWidget({ store, actions }) {
   });
 
   let pipCaptureBusy = false;
+  const pipVoiceBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'icon-btn is-compact pip-voice-btn',
+      style: { width: '24px', height: '24px' },
+      title: '语音控桌面',
+      'aria-label': '语音控桌面',
+      onClick: (ev) => {
+        ev.stopPropagation();
+        deskdiveVoiceBus.toggle({ store, actions });
+      },
+    },
+    createIcon('mic', 12)
+  );
+  deskdiveVoiceBus.subscribe(({ state: vState }) => {
+    pipVoiceBtn.className =
+      vState === 'listening'
+        ? 'icon-btn is-compact pip-voice-btn is-recording'
+        : vState === 'processing'
+        ? 'icon-btn is-compact pip-voice-btn is-processing'
+        : 'icon-btn is-compact pip-voice-btn';
+    pipVoiceBtn.disabled = vState === 'processing';
+  });
+
   const pipCaptureBtn = el(
     'button',
     {
@@ -2063,6 +2616,7 @@ export function createPipWidget({ store, actions }) {
       pipScreenBtn,
       pipLockBtn,
       sizeBtn,
+      pipVoiceBtn,
       pipCaptureBtn,
       expandBtn,
       closeBtn

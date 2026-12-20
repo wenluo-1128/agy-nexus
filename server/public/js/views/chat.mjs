@@ -267,6 +267,44 @@ const QUICK_STARTERS = [
   '列出下一步最值得优化的 3 个体验点',
 ];
 
+const VOICE_DIRECT_MODE_KEY = 'agy_voice_direct_mode';
+const VOICE_DIRECT_ORDER = ['off', 'chat', 'deskdive'];
+const VOICE_DIRECT_META = {
+  off: { label: '听写', title: '听写模式：识别后回到手机输入框，方便编辑再发送（点击切换）' },
+  chat: { label: '直传会话', title: '直传会话：识别后免确认直接发给当前电脑反重力会话执行（点击切换）' },
+  deskdive: { label: '直控桌面', title: '直控桌面：识别后免确认直接调用 DeskDive 操控电脑（点击切换）' },
+};
+
+function loadVoiceDirectMode() {
+  try {
+    const val = localStorage.getItem(VOICE_DIRECT_MODE_KEY);
+    return VOICE_DIRECT_ORDER.includes(val) ? val : 'off';
+  } catch {
+    return 'off';
+  }
+}
+
+function saveVoiceDirectMode(mode) {
+  try {
+    localStorage.setItem(VOICE_DIRECT_MODE_KEY, mode);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function formatVoiceEngineLabel(engine) {
+  const e = String(engine || '').toLowerCase();
+  if (e === 'antigravity-ls') return '反重力语音识别';
+  if (e === 'cloud-whisper') return '云端 Whisper';
+  if (e.includes('whisper')) return '本地 Whisper';
+  return '语音识别';
+}
+
+function shortenVoicePreview(text, maxLen = 18) {
+  const s = String(text || '').trim();
+  return s.length > maxLen ? `${s.slice(0, maxLen)}…` : s;
+}
+
 function draftKey(cid) {
   return `agy_draft:${cid || '__new__'}`;
 }
@@ -1219,6 +1257,51 @@ export function createChatView({ store, actions }) {
   );
   const voiceSupported = Boolean(hasNativeVoice || hasMicCapture || SpeechCtor);
 
+  const voiceDirectPillEls = [];
+  let voiceDirectMode = loadVoiceDirectMode();
+
+  function syncVoiceDirectPills() {
+    const meta = VOICE_DIRECT_META[voiceDirectMode] || VOICE_DIRECT_META.off;
+    for (const pill of voiceDirectPillEls) {
+      pill.textContent = meta.label;
+      pill.title = meta.title;
+      pill.className =
+        voiceDirectMode === 'off'
+          ? 'voice-direct-pill'
+          : voiceDirectMode === 'deskdive'
+          ? 'voice-direct-pill is-deskdive'
+          : 'voice-direct-pill is-chat';
+      pill.setAttribute('aria-label', `语音模式：${meta.label}，点击切换`);
+    }
+  }
+
+  function createVoiceDirectPill() {
+    const btn = el('button', {
+      type: 'button',
+      className: 'voice-direct-pill',
+      style: voiceSupported ? {} : { display: 'none' },
+      onClick: () => {
+        const idx = VOICE_DIRECT_ORDER.indexOf(voiceDirectMode);
+        voiceDirectMode = VOICE_DIRECT_ORDER[(idx + 1) % VOICE_DIRECT_ORDER.length];
+        saveVoiceDirectMode(voiceDirectMode);
+        syncVoiceDirectPills();
+        triggerHaptic();
+        const tips = {
+          off: '已切回「听写」模式：识别后回到输入框',
+          chat: '已开启「直传会话」：说完自动发给电脑反重力执行',
+          deskdive: '已开启「直控桌面」：说完自动直传 DeskDive 操控电脑',
+        };
+        showToast(tips[voiceDirectMode], { duration: 2000 });
+      },
+    });
+    voiceDirectPillEls.push(btn);
+    syncVoiceDirectPills();
+    return btn;
+  }
+
+  const welcomeVoiceDirectPill = createVoiceDirectPill();
+  const chatVoiceDirectPill = createVoiceDirectPill();
+
   function createPolishBar() {
     const iconWrap = el('span', { className: 'row-gap', style: { gap: '4px' } }, createIcon('refine', 13));
     const textEl = el('span', { text: '' });
@@ -1539,7 +1622,8 @@ export function createChatView({ store, actions }) {
           createIcon('plus', 16)
         ),
         welcomeProjectBtn,
-        welcomeModeBtn
+        welcomeModeBtn,
+        welcomeVoiceDirectPill
       ),
       el('div', { className: 'composer-right' }, welcomeModelBtn, welcomeVoiceControl.wrapEl, welcomeSendBtn)
     )
@@ -2093,6 +2177,45 @@ export function createChatView({ store, actions }) {
     }
   }
 
+  async function dispatchDirectVoiceChat(targetKey, text) {
+    const st = store.getState();
+    const clean = String(text || '').trim();
+    if (!clean) return;
+    if (targetKey === 'chat' && st.activeConversationId) {
+      const cid = st.activeConversationId;
+      const list = uiState.pendingByConv.get(cid) || [];
+      const entry = {
+        localId: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        prompt: clean,
+        attachments: [],
+        model: st.composerModel || '',
+        status: 'sending',
+        errorMsg: '',
+      };
+      list.push(entry);
+      uiState.pendingByConv.set(cid, list);
+      triggerHaptic();
+      await dispatchOptimisticMessage(cid, entry);
+      return;
+    }
+    const projectId = uiState.welcomeProjectId || st.filterProjectId || st.projects?.[0]?.id || '';
+    try {
+      const res = await api.createConversation({
+        projectId,
+        model: st.composerModel || undefined,
+        mode: uiState.welcomeMode,
+        prompt: clean,
+      });
+      triggerHaptic();
+      await actions.refreshConversations();
+      if (res.conversation?.id) {
+        actions.selectConversation(res.conversation.id);
+      }
+    } catch (err) {
+      showToast(err?.message || '直传创建会话失败', { type: 'error' });
+    }
+  }
+
   async function transcribeAndCommitAudio(audioBase64, mimeType, durationMs, sid) {
     if (!audioBase64) {
       rollbackVoiceSegment();
@@ -2100,7 +2223,43 @@ export function createChatView({ store, actions }) {
       showToast('未采集到有效语音，请靠近麦克风重试', { duration: 2400 });
       return;
     }
+    const targetKey = voiceUi.targetKey;
+    const modeNow = voiceDirectMode;
     try {
+      if (modeNow === 'deskdive') {
+        const st = store.getState();
+        const conv = st.activeConversation?.conversation;
+        const projectId =
+          targetKey === 'welcome'
+            ? uiState.welcomeProjectId || st.filterProjectId || st.projects?.[0]?.id || ''
+            : conv?.projectId || st.filterProjectId || st.projects?.[0]?.id || '';
+        const res = await api.deskdiveVoiceCommand({
+          audioBase64,
+          mimeType: mimeType || 'audio/wav',
+          durationMs: Number(durationMs) || 0,
+          conversationId: targetKey === 'chat' ? st.activeConversationId || '' : '',
+          projectId,
+          model: st.composerModel || undefined,
+        });
+        if (!voiceUi.open || voiceUi.sessionId !== sid) return;
+        const text = String(res?.text || '').trim();
+        closeInlineVoiceUi();
+        if (!text || res?.dispatched === false) {
+          showToast('没有听清刚才的内容，请再试一次', { duration: 2200 });
+          return;
+        }
+        triggerHaptic();
+        const eng = formatVoiceEngineLabel(res?.engine);
+        showToast(`${eng}：「${shortenVoicePreview(text)}」→ 已直传 DeskDive 执行`, {
+          type: 'success',
+          duration: 3000,
+        });
+        if (res?.conversationId) {
+          actions.refreshConversations?.();
+        }
+        return;
+      }
+
       const res = await api.transcribeVoice({
         audioBase64,
         mimeType: mimeType || 'audio/wav',
@@ -2115,7 +2274,21 @@ export function createChatView({ store, actions }) {
         showToast('没有听清刚才的内容，请再试一次', { duration: 2200 });
         return;
       }
+      const eng = formatVoiceEngineLabel(res?.engine);
+      if (modeNow === 'chat') {
+        rollbackVoiceSegment();
+        closeInlineVoiceUi();
+        voiceUi.partialText = '';
+        voiceUi.lastSegmentText = '';
+        showToast(`${eng}：「${shortenVoicePreview(text)}」→ 已直传发送`, {
+          type: 'success',
+          duration: 2800,
+        });
+        await dispatchDirectVoiceChat(targetKey, text);
+        return;
+      }
       commitVoiceFinalText(text);
+      showToast(`${eng}已填入输入框`, { duration: 1600 });
     } catch (err) {
       if (!voiceUi.open || voiceUi.sessionId !== sid) return;
       rollbackVoiceSegment();
@@ -2190,6 +2363,11 @@ export function createChatView({ store, actions }) {
       return true;
     };
     window.__agyVoiceState = (stateName) => {
+      const ov = window.__agyActiveVoiceOverride;
+      if (ov && typeof ov.onState === 'function') {
+        ov.onState(stateName);
+        return;
+      }
       const s = String(stateName || '');
       if (s === 'idle') {
         closeInlineVoiceUi();
@@ -2202,11 +2380,21 @@ export function createChatView({ store, actions }) {
       }
     };
     window.__agyVoiceRms = (level) => {
+      const ov = window.__agyActiveVoiceOverride;
+      if (ov && typeof ov.onRms === 'function') {
+        ov.onRms(level);
+        return;
+      }
       if (voiceUi.open && voiceUi.status === 'listening') {
         applyVoiceWaveLevel(level);
       }
     };
     window.__agyVoiceAudioReady = async (mimeType = 'audio/wav', durationMs = 0) => {
+      const ov = window.__agyActiveVoiceOverride;
+      if (ov && typeof ov.onAudioReady === 'function') {
+        await ov.onAudioReady(mimeType, durationMs);
+        return;
+      }
       if (voiceUi.finalizeTimerId) {
         clearTimeout(voiceUi.finalizeTimerId);
         voiceUi.finalizeTimerId = null;
@@ -2231,6 +2419,11 @@ export function createChatView({ store, actions }) {
       commitVoiceFinalText(transcript);
     };
     window.__agyVoiceError = (msg) => {
+      const ov = window.__agyActiveVoiceOverride;
+      if (ov && typeof ov.onError === 'function') {
+        ov.onError(msg);
+        return;
+      }
       rollbackVoiceSegment();
       voiceUi.partialText = '';
       voiceUi.lastSegmentText = '';
@@ -2531,7 +2724,7 @@ export function createChatView({ store, actions }) {
     el(
       'div',
       { className: 'composer-bar' },
-      el('div', { className: 'composer-tools' }, attachBtn),
+      el('div', { className: 'composer-tools' }, attachBtn, chatVoiceDirectPill),
       el('div', { className: 'composer-right' }, modelChipBtn, chatVoiceControl.wrapEl, stopBtn, sendBtn)
     )
   );
