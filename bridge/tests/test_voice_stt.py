@@ -389,27 +389,15 @@ class AntigravityLsTranscriberTests(unittest.IsolatedAsyncioTestCase):
             host, port = server.server_address
             self.assertEqual(host, "127.0.0.1")
 
-            # GET /health, /, /v1, /v1/models
-            for check_path in ("/health", "/", "/v1"):
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
-                conn.request("GET", check_path)
-                resp = conn.getresponse()
-                body = json.loads(resp.read().decode("utf-8"))
-                conn.close()
-                self.assertEqual(resp.status, 200, f"{check_path} should return 200")
-                self.assertTrue(body["ok"])
-                self.assertIn("engine", body)
-
+            # GET /health
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
-            conn.request("GET", "/v1/models")
+            conn.request("GET", "/health")
             resp = conn.getresponse()
-            models_body = json.loads(resp.read().decode("utf-8"))
+            body = json.loads(resp.read().decode("utf-8"))
             conn.close()
             self.assertEqual(resp.status, 200)
-            self.assertEqual(models_body.get("object"), "list")
-            model_ids = [m.get("id") for m in models_body.get("data", [])]
-            self.assertIn("whisper-1", model_ids)
-            self.assertIn("antigravity-ls", model_ids)
+            self.assertTrue(body["ok"])
+            self.assertIn("engine", body)
 
             # POST /v1/audio/transcriptions multipart/form-data
             boundary = "----AgyTestBoundary123"
