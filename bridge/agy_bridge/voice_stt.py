@@ -612,9 +612,21 @@ class LocalSttLoopbackServer:
                 self.wfile.write(raw)
 
             def do_GET(self) -> None:
-                path = urllib.parse.urlsplit(self.path).path
-                if path == "/health":
+                path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
+                if path in ("/", "/v1", "/health"):
                     self._send_json(200, {"ok": True, "engine": stt.active_engine_name})
+                    return
+                if path in ("/v1/models", "/models"):
+                    self._send_json(
+                        200,
+                        {
+                            "object": "list",
+                            "data": [
+                                {"id": "whisper-1", "object": "model"},
+                                {"id": "antigravity-ls", "object": "model"},
+                            ],
+                        },
+                    )
                     return
                 self._send_json(404, {"error": {"code": "NOT_FOUND", "message": "Not found"}})
 

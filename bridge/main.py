@@ -23,6 +23,7 @@ from agy_bridge.config import BridgeConfig, SingleInstanceLock, load_config
 from agy_bridge.conversation_stopper import ConversationStopper
 from agy_bridge.deskdive_service import DeskDiveService
 from agy_bridge.desktop_control import DesktopController
+from agy_bridge.pc_voice_assistant import PcVoiceAssistant, PcVoiceDispatcher
 from agy_bridge.fleet_orchestrator import FleetOrchestrator
 from agy_bridge.quota import QuotaService
 from agy_bridge.runner import (
@@ -119,6 +120,30 @@ async def _run_async(cfg: BridgeConfig) -> None:
         except OSError as exc:
             LOGGER.warning("Failed to bind local STT loopback server on 127.0.0.1:%d: %s", stt_port, exc)
 
+    pc_voice: PcVoiceAssistant | None = None
+    pc_voice_enabled = os.environ.get("AGY_PC_VOICE_ENABLED", "1").strip().lower() not in (
+        "0",
+        "false",
+        "off",
+        "no",
+    )
+    if sys.platform == "win32" and pc_voice_enabled and stt_service is not None:
+        try:
+            voice_session_file = cfg.app_data_dir / "sidecar_data" / "agy-nexus" / "pc-voice-session.json"
+            pc_dispatcher = PcVoiceDispatcher(
+                conv_client=runner.dispatcher.conv_client,
+                agent_api=runner.dispatcher.agent_api,
+                project_registry=runner.dispatcher.project_registry,
+                deskdive_service=runner.dispatcher.deskdive_service,
+                session_file=voice_session_file,
+            )
+            pc_voice = PcVoiceAssistant(stt_service=stt_service, dispatcher=pc_dispatcher)
+            pc_voice.start(loop)
+            LOGGER.info("PC global voice controller started (F8=listen, Ctrl+Shift+F8=always-on)")
+        except Exception as exc:
+            LOGGER.warning("Failed to start PC global voice controller: %s", exc)
+            pc_voice = None
+
     def _request_stop(*_args) -> None:
         LOGGER.info("Shutdown signal received, stopping AGY Nexus bridge...")
         runner.stop()
@@ -135,6 +160,8 @@ async def _run_async(cfg: BridgeConfig) -> None:
     try:
         await runner.run_forever()
     finally:
+        if pc_voice is not None:
+            pc_voice.stop()
         if local_stt_server is not None:
             local_stt_server.stop()
         if runner.dispatcher.deskdive_service is not None:
